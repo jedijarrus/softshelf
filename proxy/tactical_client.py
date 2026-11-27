@@ -210,6 +210,18 @@ class TacticalClient:
             "status":   a.get("status", "unknown"),
         }
 
+    async def list_online_agent_ids(self) -> set[str] | None:
+        """Agent-IDs, die Tactical gerade als online fuehrt. Ein API-Call
+        (60s gecachet). None bei API-Fehler — der Caller darf dann nicht
+        'niemand online' annehmen, sondern muss den Lauf auslassen."""
+        agents = await self._list_agents_cached()
+        if agents is None:
+            return None
+        return {
+            a["agent_id"] for a in agents
+            if a.get("agent_id") and a.get("status") == "online"
+        }
+
     async def find_agent_by_hostname(self, hostname: str) -> dict | None:
         """Sucht Tactical-Agent ueber Hostname (case-insensitive)."""
         if not hostname or not isinstance(hostname, str):

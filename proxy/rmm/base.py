@@ -78,6 +78,14 @@ class RMMClient(Protocol):
     async def find_agent_by_ip(self, ip: str) -> dict | None:
         """Reverse-Lookup IP → agent_id (Setup-Register-Flow)."""
 
+    async def list_online_agent_ids(self) -> set[str] | None:
+        """IDs aller Agents, die das RMM gerade als online fuehrt.
+
+        Grundlage fuer die laufende Inventur (`inventory_scan.py`): gescannt
+        wird, wer im RMM online ist — unabhaengig davon, ob der Kiosk-Client
+        gerade laeuft. None bei API-Fehler (nicht leere Menge!).
+        """
+
     async def check_agent_status(self, agent_id: str) -> dict:
         """Liefert online/last_seen-Info fuer Pre-Flight-Checks vor Dispatch.
 

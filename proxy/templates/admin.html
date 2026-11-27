@@ -11830,7 +11830,7 @@ function renderPkgAgentsPanel(data) {
       <div class="empty-mini" style="padding:24px 16px; text-align:center; color:var(--fg-4)">
         <p style="margin:0 0 6px"><b>Kein Gerät hat dieses Paket aktuell installiert.</b></p>
         ${ptype === 'choco' || ptype === 'winget'
-          ? '<p style="margin:0; font-size:11px">Der nächtliche Scan oder ein gezielter Re-Scan muss zuerst den Zustand aufbauen — oder via „+ Agent zuweisen" direkt auslösen.</p>'
+          ? '<p style="margin:0; font-size:11px">Die laufende Inventur (alle 15 min für Rechner, die in Tactical online sind) oder ein gezielter Re-Scan muss zuerst den Zustand aufbauen — oder via „+ Agent zuweisen" direkt auslösen.</p>'
           : '<p style="margin:0; font-size:11px">Admin kann via „+ Agent zuweisen" manuell installieren.</p>'}
       </div>`;
     return;

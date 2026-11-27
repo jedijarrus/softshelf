@@ -29,6 +29,7 @@ from PIL.Image import DecompressionBombError
 import admin_auth
 import database
 import file_uploads
+import inventory_scan
 import plugin_hosts
 import winget_catalog
 import winget_enrichment
@@ -7126,9 +7127,9 @@ async def winget_discovery_count():
 @router.post("/admin/api/winget/rescan/{agent_id}", dependencies=[Depends(_require_admin)])
 async def winget_rescan(agent_id: str):
     """
-    Triggert einen sofortigen targeted Re-Scan eines Agents. Setzt
-    consecutive_failures zurück damit Agents die aus dem nightly-Batch
-    rausgefallen sind wieder am nächsten Run teilnehmen.
+    Triggert einen sofortigen targeted Re-Scan eines Agents. Setzt die
+    Fehlerzaehler zurück, damit ein Agent mit vielen Fehlversuchen wieder
+    im normalen Takt der laufenden Inventur landet.
     """
     if not _AGENT_ID_RE.fullmatch(agent_id):
         raise HTTPException(status_code=400, detail="Ungültige Agent-ID")
@@ -7146,8 +7147,10 @@ async def winget_rescan(agent_id: str):
 
 @router.post("/admin/api/winget/run-nightly", dependencies=[Depends(_require_admin)])
 async def winget_run_nightly_now():
-    """Manueller Trigger für den nightly-Scan (für Tests + on-demand)."""
-    _spawn_bg(winget_scanner.run_nightly_scan())
+    """Manueller Trigger: Inventur sofort fuer alle Agents, die im RMM online
+    sind — ohne Faelligkeits-Pruefung und ohne Obergrenze pro Lauf.
+    (Pfad historisch 'run-nightly', bleibt fuer bestehende Aufrufer.)"""
+    _spawn_bg(inventory_scan.run_inventory_scan(force=True, limit=None))
     return {"ok": True, "started": True}
 
 

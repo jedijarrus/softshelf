@@ -135,13 +135,14 @@ async def _match_display_name(
 
 async def _collect_fleet_software() -> dict[str, dict[str, Any]]:
     """
-    Holt von Tactical pro online-Agent die installierte Software-Liste und
-    aggregiert über die Flotte zu einem dict[normalized_name → {display_name,
-    publisher, count}]. Verwendet `agents.last_seen` als Online-Filter.
+    Holt von Tactical pro registriertem Agent die installierte Software-Liste
+    und aggregiert über die Flotte zu einem dict[normalized_name →
+    {display_name, publisher, count}]. Kein Online-Filter: die Liste liegt
+    in Tactical und ist auch abrufbar, wenn der Rechner gerade aus ist.
     """
-    candidates = await database.get_agents_due_for_scan(
-        online_threshold_seconds=300
-    )
+    candidates = [
+        a for a in await database.get_agents() if not a.get("banned")
+    ]
     if not candidates:
         return {}
 
@@ -196,7 +197,7 @@ async def run_enrichment_job(
 ) -> dict[str, Any]:
     """
     Täglicher Enrichment-Job:
-      1. Tactical-software-scan über alle online Agents → fleet histogram
+      1. Tactical-software-scan über alle registrierten Agents → fleet histogram
       2. Reset aller install_counts
       3. Pro distinct display_name: catalog match → upsert mit count
       4. Cleanup stale entries

@@ -5,12 +5,12 @@ Triggert via Tactical-`run_command` einen `winget list` und `winget upgrade`
 auf einem Windows-Agent, parsed das Text-Output und schreibt das Ergebnis
 in `agent_winget_state` + `agent_scan_meta`.
 
-Zwei Entry-Points:
-  - scan_agent(agent_id)        → Targeted Re-Scan eines einzelnen Agents
-                                  (z. B. nach einer User-Aktion im Kiosk)
-  - run_nightly_scan()          → Fleet-wide Batch via APScheduler
-                                  (Pre-Filter via kiosk-client last_seen,
-                                   Semaphore-bounded Concurrency)
+Entry-Point:
+  - scan_agent(agent_id)        → Scan eines einzelnen Agents (nach einer
+                                  User-Aktion, per „Neu scannen“ oder aus
+                                  der laufenden Inventur)
+  Der Flotten-Lauf (alle 15 min, online im RMM + faellig) liegt in
+  `inventory_scan.py` und ruft scan_agent pro Agent auf.
 
 Parser-Strategie:
   Windows PowerShell 5.1 (auf jedem Win11 vorhanden). Buffer-Breite wird auf
@@ -512,60 +512,4 @@ async def scan_agent(agent_id: str, timeout: int = _DEFAULT_TIMEOUT) -> dict[str
         "count":    len(state_rows),
         "warnings": warnings,
         "error":    None,
-    }
-
-
-async def run_nightly_scan(
-    concurrency: int = 20,
-    online_threshold: int = 300,
-    timeout_per_agent: int = _DEFAULT_TIMEOUT,
-) -> dict[str, Any]:
-    """
-    Fleet-wide nightly Scan. Wird vom APScheduler einmal pro Tag aufgerufen.
-
-    Pre-Filter via eigener `agents.last_seen` (kostenlos, kein Tactical-Call).
-    Bounded concurrency via Semaphore. Offline-Agents werden geskipped.
-    """
-    candidates = await database.get_agents_due_for_scan(
-        online_threshold_seconds=online_threshold
-    )
-    if not candidates:
-        logger.info("nightly winget scan: no candidates (no online agents)")
-        return {"scanned": 0, "ok": 0, "failed": 0}
-
-    sem = asyncio.Semaphore(concurrency)
-    ok_count = 0
-    fail_count = 0
-
-    async def _one(agent: dict):
-        nonlocal ok_count, fail_count
-        async with sem:
-            try:
-                result = await scan_agent(
-                    agent["agent_id"], timeout=timeout_per_agent
-                )
-                if result.get("ok"):
-                    ok_count += 1
-                else:
-                    fail_count += 1
-            except Exception as e:
-                fail_count += 1
-                logger.warning(
-                    "nightly scan exception for %s: %s",
-                    agent.get("agent_id"), e,
-                )
-
-    logger.info(
-        "nightly winget scan starting: %d candidates, concurrency=%d",
-        len(candidates), concurrency,
-    )
-    await asyncio.gather(*(_one(a) for a in candidates))
-    logger.info(
-        "nightly winget scan done: %d ok, %d failed",
-        ok_count, fail_count,
-    )
-    return {
-        "scanned": len(candidates),
-        "ok":      ok_count,
-        "failed":  fail_count,
     }

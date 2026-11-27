@@ -23,11 +23,10 @@ scheduler: "AsyncIOScheduler | None" = None
 from apscheduler.triggers.cron import CronTrigger
 
 import admin_auth
-import choco_scanner
 import database
 import file_uploads
+import inventory_scan
 import winget_catalog
-import winget_scanner
 import winget_enrichment
 from auth import verify_download_token
 from config import RUNTIME_KEYS, get_settings, runtime_int, runtime_value
@@ -104,13 +103,13 @@ async def _winget_catalog_refresh_job():
         logger.exception("winget catalog refresh job crashed: %s", e)
 
 
-async def _winget_nightly_job():
+async def _inventory_scan_job():
     """APScheduler-Job-Wrapper: schwerer asyncio-Code, eigene Exception-Boundary
     damit ein Fehler den Scheduler nicht killt."""
     try:
-        await winget_scanner.run_nightly_scan()
+        await inventory_scan.run_inventory_scan()
     except Exception as e:
-        logger.exception("nightly winget scan job crashed: %s", e)
+        logger.exception("inventory scan job crashed: %s", e)
 
 
 async def _winget_enrichment_job():
@@ -118,13 +117,6 @@ async def _winget_enrichment_job():
         await winget_enrichment.run_enrichment_job()
     except Exception as e:
         logger.exception("winget enrichment job crashed: %s", e)
-
-
-async def _choco_nightly_job():
-    try:
-        await choco_scanner.run_nightly_scan()
-    except Exception as e:
-        logger.exception("nightly choco scan job crashed: %s", e)
 
 
 async def _action_log_cleanup_job():
@@ -553,9 +545,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("Script cleanup on startup: %s", e)
 
-    # APScheduler für nightly winget Scan + Enrichment + Catalog-Refresh.
-    # Reihenfolge: Catalog refresh zuerst, dann scan, dann enrichment (das den
-    # frischen Catalog mit dem Scan kombiniert).
+    # APScheduler: nachts Catalog-Refresh (01:30) + Enrichment (02:30, nutzt
+    # den frischen Catalog). Die Software-Inventur laeuft tagsueber alle
+    # 15 min (siehe inventory_scan.py) — nachts sind kaum Rechner an.
     global scheduler
     scheduler = AsyncIOScheduler(timezone="UTC")
     scheduler.add_job(
@@ -567,25 +559,9 @@ async def lifespan(app: FastAPI):
         misfire_grace_time=3600,
     )
     scheduler.add_job(
-        _winget_nightly_job,
-        CronTrigger(hour=2, minute=0),
-        id="winget_nightly_scan",
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=3600,
-    )
-    scheduler.add_job(
         _winget_enrichment_job,
         CronTrigger(hour=2, minute=30),
         id="winget_enrichment",
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=3600,
-    )
-    scheduler.add_job(
-        _choco_nightly_job,
-        CronTrigger(hour=2, minute=15),
-        id="choco_nightly_scan",
         max_instances=1,
         coalesce=True,
         misfire_grace_time=3600,
@@ -618,6 +594,16 @@ async def lifespan(app: FastAPI):
         max_instances=1,
         coalesce=True,
         misfire_grace_time=120,
+    )
+    # Alle 15 Min: Software-Inventur (winget + choco) fuer Agents, die im
+    # RMM online und faellig sind (1x am Tag, Fehlschlaege nach 2h erneut).
+    scheduler.add_job(
+        _inventory_scan_job,
+        IntervalTrigger(minutes=15),
+        id="inventory_scan",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=900,
     )
     # Alle 15 Min: pruefe Rollouts, auto-advance wenn enabled + Bedingungen passen
     scheduler.add_job(

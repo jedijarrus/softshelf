@@ -8,7 +8,7 @@ pipe-separierte Output und schreibt das Ergebnis in `agent_choco_state`
 
 Spiegelt das Schema-Pattern von `winget_scanner.py` ab:
   - scan_agent(agent_id)        → Targeted Re-Scan eines einzelnen Agents
-  - run_nightly_scan()          → Fleet-wide Batch via APScheduler
+  - Flotten-Lauf                → `inventory_scan.py` (nach dem winget-Scan)
 
 choco-Output-Format mit `--limit-output`:
   list:     name|version
@@ -200,50 +200,3 @@ async def scan_agent(agent_id: str, timeout: int = _DEFAULT_TIMEOUT) -> dict[str
         "choco scan ok for agent %s: %d rows", agent_id, len(state_rows)
     )
     return {"ok": True, "count": len(state_rows), "error": None}
-
-
-async def run_nightly_scan(
-    concurrency: int = 20,
-    online_threshold: int = 300,
-    timeout_per_agent: int = _DEFAULT_TIMEOUT,
-) -> dict[str, Any]:
-    """Fleet-wide nightly choco-Scan. Wird vom APScheduler 1× pro Tag
-    aufgerufen. Pre-Filter wie beim winget-Scanner — online via eigener
-    last_seen, gebannte/abgelaufene Agents skippen."""
-    candidates = await database.get_agents_due_for_scan(
-        online_threshold_seconds=online_threshold
-    )
-    if not candidates:
-        logger.info("nightly choco scan: no candidates (no online agents)")
-        return {"scanned": 0, "ok": 0, "failed": 0}
-
-    sem = asyncio.Semaphore(concurrency)
-    ok_count = 0
-    fail_count = 0
-
-    async def _one(agent: dict):
-        nonlocal ok_count, fail_count
-        async with sem:
-            try:
-                result = await scan_agent(agent["agent_id"], timeout=timeout_per_agent)
-                if result.get("ok"):
-                    ok_count += 1
-                else:
-                    fail_count += 1
-            except Exception as e:
-                fail_count += 1
-                logger.warning(
-                    "nightly choco scan exception for %s: %s",
-                    agent.get("agent_id"), e,
-                )
-
-    logger.info(
-        "nightly choco scan starting: %d candidates, concurrency=%d",
-        len(candidates), concurrency,
-    )
-    await asyncio.gather(*(_one(a) for a in candidates))
-    logger.info(
-        "nightly choco scan done: %d ok, %d failed",
-        ok_count, fail_count,
-    )
-    return {"scanned": len(candidates), "ok": ok_count, "failed": fail_count}

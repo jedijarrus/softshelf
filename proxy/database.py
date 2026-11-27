@@ -815,6 +815,18 @@ async def init_db():
             await db.execute(
                 "ALTER TABLE agent_scan_meta ADD COLUMN last_action_error_acked_at TEXT"
             )
+        # Laufende Inventur (inventory_scan.py): eigener Zeitstempel + Fehler-
+        # zaehler, unabhaengig von last_scan_at (das auch gezielte Re-Scans
+        # und choco-only-Scans setzen).
+        if "auto_scan_at" not in sm_cols:
+            await db.execute(
+                "ALTER TABLE agent_scan_meta ADD COLUMN auto_scan_at TEXT"
+            )
+        if "auto_scan_failures" not in sm_cols:
+            await db.execute(
+                "ALTER TABLE agent_scan_meta ADD COLUMN auto_scan_failures "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
 
         # Migration: profile.auto_update + auto_update_at
         async with db.execute("PRAGMA table_info(profiles)") as cur:
@@ -3784,39 +3796,49 @@ async def get_top_outdated_packages(limit: int = 10) -> list[dict]:
     return combined[:limit]
 
 
-async def get_agents_due_for_scan(
-    online_threshold_seconds: int = 300,
-    skip_failures_above: int = 7,
-) -> list[dict]:
+async def get_inventory_scan_agents() -> list[dict]:
     """
-    Gibt Agents zurück die für den nightly-Scan in Frage kommen:
-      - last_seen <= online_threshold_seconds (Kiosk-Client war kürzlich online)
-      - nicht gebannt
-      - consecutive_failures < skip_failures_above
+    Alle registrierten, nicht gebannten Agents mit dem Stand der laufenden
+    Inventur. Welche davon gerade online und faellig sind, entscheidet
+    `inventory_scan.py` (Online-Status kommt aus dem RMM, nicht aus der DB).
     """
     async with _db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT a.agent_id, a.hostname, a.last_seen, "
-            "       COALESCE(m.consecutive_failures, 0) AS failures "
+            "SELECT a.agent_id, a.hostname, m.auto_scan_at, "
+            "       COALESCE(m.auto_scan_failures, 0) AS auto_scan_failures "
             "FROM agents a "
             "LEFT JOIN agent_scan_meta m ON m.agent_id = a.agent_id "
             "LEFT JOIN agent_blocklist b ON b.agent_id = a.agent_id "
-            "WHERE b.agent_id IS NULL "
-            "  AND (julianday('now') - julianday(a.last_seen)) * 86400 <= ? "
-            "  AND COALESCE(m.consecutive_failures, 0) < ?",
-            (online_threshold_seconds, skip_failures_above),
+            "WHERE b.agent_id IS NULL"
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
 
-async def reset_scan_failures(agent_id: str):
-    """Setzt consecutive_failures auf 0 — wird vom manuellen Re-Scan-Button
-    aufgerufen, damit ein als 'gestoppt' markierter Agent wieder am nightly
-    Batch teilnimmt."""
+async def record_auto_scan(agent_id: str, ok: bool):
+    """Haelt fest, dass die laufende Inventur diesen Agent gerade versucht
+    hat. ok=True setzt den Fehlerzaehler zurueck, sonst +1."""
     async with _db() as db:
         await db.execute(
-            "UPDATE agent_scan_meta SET consecutive_failures = 0 WHERE agent_id = ?",
+            "INSERT INTO agent_scan_meta (agent_id, auto_scan_at, auto_scan_failures) "
+            "VALUES (?, datetime('now'), ?) "
+            "ON CONFLICT(agent_id) DO UPDATE SET "
+            "auto_scan_at = datetime('now'), "
+            "auto_scan_failures = CASE WHEN ? THEN 0 "
+            "                     ELSE COALESCE(auto_scan_failures, 0) + 1 END",
+            (agent_id, 0 if ok else 1, 1 if ok else 0),
+        )
+        await db.commit()
+
+
+async def reset_scan_failures(agent_id: str):
+    """Setzt die Fehlerzaehler auf 0 — wird vom manuellen Re-Scan-Button
+    aufgerufen, damit ein Agent mit vielen Fehlversuchen wieder im normalen
+    Takt der laufenden Inventur landet."""
+    async with _db() as db:
+        await db.execute(
+            "UPDATE agent_scan_meta SET consecutive_failures = 0, "
+            "auto_scan_failures = 0 WHERE agent_id = ?",
             (agent_id,),
         )
         await db.commit()

@@ -86,7 +86,8 @@ Background-Jobs. Auf dem Host unter `/opt/softshelf/`.
 | `winget_catalog.py` | Lokal gemirrowter Microsoft-winget-Source (täglich cdn.winget.microsoft.com). |
 | `winget_scanner.py` | Per-Agent winget-Inventur via `winget export` + `winget upgrade`. |
 | `choco_scanner.py` | Per-Agent choco-Inventur. |
-| `winget_enrichment.py` | Nightly: Tactical-Software ↔ winget-Catalog Matching. |
+| `inventory_scan.py` | Laufende Flotten-Inventur alle 15 Min: Online-Status aus dem RMM (`list_online_agent_ids`), Fälligkeit über `agent_scan_meta.auto_scan_at` / `auto_scan_failures`. |
+| `winget_enrichment.py` | Täglich 02:30: Tactical-Software ↔ winget-Catalog Matching. |
 | `middleware/csrf.py` | CSRF-Schutz für state-changing Methoden. |
 | `middleware/rate_limit.py` | Per-IP Rate-Limiting mit separaten Buckets für Login / Admin-API / Register. |
 | `middleware/audit_logger.py` | HTTP-Request-Log. |
@@ -737,9 +738,8 @@ Retry-Callback advanced dann selbst.
 | Job-ID | Trigger | Zweck |
 |---|---|---|
 | `winget_catalog_refresh` | Cron 01:30 | Download `source.msix` |
-| `winget_nightly_scan` | Cron 02:00 | Flotten-winget-Inventur |
-| `choco_nightly_scan` | Cron 02:15 | Flotten-choco-Inventur |
-| `winget_enrichment` | Cron 02:30 | Tactical-Software ↔ Catalog |
+| `inventory_scan` | Intervall 15 Min | Software-Inventur winget + choco (`inventory_scan.py`): Agents, die im RMM online und fällig sind — 1× am Tag (20 h), Fehlschlag nach 2 h erneut, ab 7 Fehlschlägen alle 24 h; max. 30 pro Lauf |
+| `winget_enrichment` | Cron 02:30 | Tactical-Software ↔ Catalog (alle registrierten Agents, Software-Liste liegt in Tactical) |
 | `profile_autoupdate` | Cron 03:00 | Profile mit `auto_update=1` |
 | `scheduled_jobs_tick` | Intervall 1 Min | Wartungsfenster |
 | `rollout_auto_advance` | Intervall 15 Min | Phasen-Advancement (per-Paket) |

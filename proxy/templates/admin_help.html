@@ -1079,10 +1079,20 @@
 <table class="doc-table">
   <thead><tr><th>Quelle</th><th>Was</th><th>Wann</th></tr></thead>
   <tbody>
-    <tr><td><b>winget export / upgrade</b></td><td>Per-Agent winget-Inventur (installierte IDs, verfügbare Upgrades). Liefert exakte winget-IDs.</td><td>Nightly 02:00 UTC + manuell „Neu scannen" pro Agent</td></tr>
+    <tr><td><b>winget export / upgrade</b></td><td>Per-Agent winget-Inventur (installierte IDs, verfügbare Upgrades). Liefert exakte winget-IDs.</td><td>Laufend alle 15 min für Rechner, die in Tactical online sind (siehe unten) + nach jeder Aktion + manuell „Neu scannen" pro Agent</td></tr>
     <tr><td><b>Tactical software_scan</b></td><td>Windows-Software-Scan von Tactical. Liefert Display-Namen + Publisher + Version (kein winget-ID-Mapping).</td><td>Tactical-eigene Scan-Periode (i.d.R. täglich)</td></tr>
   </tbody>
 </table>
+
+<h3>Laufende Inventur (winget + choco)</h3>
+<p>Alle 15 Minuten prüft {{SF_BRAND}}, welche registrierten Rechner in Tactical gerade <b>online</b> sind — egal ob der Kiosk läuft oder jemand angemeldet ist. Davon werden die fälligen gescannt, erst winget, dann choco:</p>
+<ul>
+  <li>noch nie gescannt → sofort</li>
+  <li>letzter Lauf ok → wieder nach 20 Stunden, also einmal am Tag kurz nach dem Hochfahren</li>
+  <li>letzter Lauf fehlgeschlagen → nach 2 Stunden erneut</li>
+  <li>ab 7 Fehlschlägen in Folge → nur noch alle 24 Stunden („Neu scannen" setzt den Zähler zurück)</li>
+</ul>
+<p>Pro Lauf höchstens 30 Rechner, die am längsten nicht gescannten zuerst — so verteilt sich der Morgen auf mehrere Läufe. Ist Tactical nicht erreichbar, fällt der Lauf aus und der nächste holt es nach.</p>
 
 <h3>Winget-Enrichment-Job</h3>
 <p>Cron 02:30 UTC. Holt alle Tactical-Software-Einträge der gesamten Flotte, dedupliziert pro Display-Name, matcht gegen den lokalen winget-Catalog mit Token-Score-Ranking + Confidence-Heuristik. Trifft eine sichere Übereinstimmung → winget-ID wird mit dem Software-Eintrag verknüpft. So sieht man im Discovery-Tab pro Software-Name nicht nur „Litware 4.x auf 12 Agents", sondern auch „→ <code>Litware.Litware</code>" als 1-Klick-Activate.</p>
@@ -1096,7 +1106,7 @@
 </ul>
 
 <h3>Manueller Re-Trigger</h3>
-<p>Settings → <code>Discovery → Winget-Catalog refreshen</code> / <code>Nightly-Scan jetzt starten</code> / <code>Enrichment jetzt starten</code>. Hilfreich nach Catalog-Updates oder wenn ein neuer Agent gerade gerade frisch eingeloggt ist.</p>
+<p>Einzelner Rechner: Agent-Detail → <code>Neu scannen</code> (winget + choco sofort). Ganze Flotte per Admin-API: <code>POST /admin/api/winget/run-nightly</code> scannt sofort alle online Rechner ohne Fälligkeits-Prüfung, <code>POST /admin/api/winget/run-enrichment</code> startet den Enrichment-Job.</p>
 </section>
 
 <!-- ═══════════════════════════════════════════════════════════════════ -->

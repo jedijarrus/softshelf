@@ -22,8 +22,10 @@ from a browser.
     a daily-refreshed mirror of `cdn.winget.microsoft.com/cache/source.msix`,
     enable a package with one click, and have the agent install/upgrade
     silently as SYSTEM via `winget install --scope machine`.
-- **Per-agent inventory for winget AND choco** built nightly. Two schedulers
-  run on every online agent: the winget scanner triggers `winget export` +
+- **Per-agent inventory for winget AND choco**, refreshed once a day per
+  agent. Every 15 minutes the proxy picks the agents that the RMM reports as
+  online and that are due, so machines are scanned shortly after they boot
+  rather than at night. The winget scanner triggers `winget export` +
   `winget upgrade` and the choco scanner triggers `choco list` +
   `choco outdated`. Both feed structured per-agent state tables. The agent
   detail view in the admin UI deduplicates the result with the Tactical
@@ -31,7 +33,7 @@ from a browser.
   including which packages are managed by Softshelf, which source they
   come from (winget / choco / custom), which are installed but unmanaged,
   and which have upgrades waiting.
-- **Fleet discovery** that turns the nightly scan into actionable suggestions:
+- **Fleet discovery** that turns the inventory into actionable suggestions:
   any winget package installed on at least one agent but not yet whitelisted
   shows up in a one-click *Activate* list. A bonus enrichment pass takes
   Tactical software-scan display names and fuzzy-matches them against the
@@ -148,7 +150,8 @@ admin workflows.
    outdated-detection and push updates. For winget the upgrade state comes
    from `winget export` + `winget upgrade`. For choco it comes from
    `choco list --limit-output` + `choco outdated --limit-output`. Both run
-   nightly via APScheduler and after every targeted action.
+   once a day per online agent (APScheduler, every 15 minutes) and after
+   every targeted action.
 
 There is no persistent reverse-tunnel, no open port on the endpoint, and
 no shared credential on the client side — just a signed JWT issued once
@@ -248,9 +251,10 @@ softshelf/
 │   ├── admin_auth.py     # scrypt, sessions, Entra OIDC
 │   ├── tactical_client.py # Tactical RMM API wrapper
 │   ├── winget_catalog.py # local mirror of the Microsoft winget source
-│   ├── winget_scanner.py # nightly + targeted per-agent winget scan
+│   ├── winget_scanner.py # per-agent winget scan
+│   ├── inventory_scan.py # every 15 min: scan online agents that are due
 │   ├── winget_enrichment.py # daily Tactical-scan → winget-id matcher
-│   ├── choco_scanner.py  # nightly + targeted per-agent choco scan
+│   ├── choco_scanner.py  # per-agent choco scan
 │   │                     # (choco list + choco outdated)
 │   ├── workflow_engine.py # workflow orchestration: state machine, step
 │   │                     # dispatch (install/script/reboot), failure policies,

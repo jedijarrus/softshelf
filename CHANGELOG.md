@@ -11,6 +11,20 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Changed
 
+- **Software-Inventur tagsüber statt nachts.** Die Scans um 02:00 (winget)
+  und 02:15 UTC (choco) liefen nur auf Rechnern, deren Kiosk sich in den
+  letzten 5 Minuten gemeldet hatte — nachts also fast keinen. Jetzt prüft
+  ein Job alle 15 Minuten, welche registrierten Rechner in Tactical online
+  sind, und scannt die fälligen (winget, danach choco): einmal am Tag
+  (nach 20 Stunden), nach einem Fehlschlag nach 2 Stunden erneut, ab 7
+  Fehlschlägen in Folge nur noch alle 24 Stunden statt gar nicht mehr.
+  Höchstens 30 Rechner pro Lauf, die ältesten zuerst. Neue Spalten
+  `agent_scan_meta.auto_scan_at` / `auto_scan_failures` (Migration beim
+  Start). `POST /admin/api/winget/run-nightly` scannt jetzt sofort alle
+  online Rechner.
+- **Enrichment (02:30) über alle Rechner.** Die Software-Liste kommt aus
+  Tactical und ist auch abrufbar, wenn der Rechner aus ist; bisher wurden
+  nur Rechner mit laufendem Kiosk abgefragt.
 - **Neue Benutzer starten mit der Rolle Mitteilungen statt viewer.** Wer sich
   zum ersten Mal per Entra-SSO anmeldet, bekommt die Rolle `messages` (nur
   Mitteilungen und Zielgruppen, sieht sonst nichts); auch die Einladung hat
