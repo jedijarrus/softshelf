@@ -220,6 +220,19 @@ async def init_db():
                 PRIMARY KEY (agent_id, winget_id)
             );
 
+            -- Ein Update, das winget auf einem Rechner auch nach den Retries
+            -- (ohne --scope machine, mit --locale en-US) als „passt nicht zu
+            -- diesem System" ablehnt: diese Version bekommt der Rechner nicht
+            -- mehr angeboten (replace_agent_winget_state), bis eine neuere
+            -- erscheint.
+            CREATE TABLE IF NOT EXISTS winget_not_applicable (
+                agent_id   TEXT NOT NULL,
+                winget_id  TEXT NOT NULL COLLATE NOCASE,
+                version    TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')),
+                PRIMARY KEY (agent_id, winget_id)
+            );
+
             CREATE TABLE IF NOT EXISTS agent_choco_state (
                 agent_id          TEXT NOT NULL,
                 choco_name        TEXT NOT NULL,
@@ -2171,6 +2184,7 @@ async def delete_agent(agent_id: str):
     async with _db() as db:
         await db.execute("DELETE FROM agent_installations WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_winget_state WHERE agent_id = ?", (agent_id,))
+        await db.execute("DELETE FROM winget_not_applicable WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_choco_state WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_scan_meta WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_profiles WHERE agent_id = ?", (agent_id,))
@@ -3232,8 +3246,31 @@ async def replace_agent_winget_state(
     `rows` ist eine Liste von dicts mit den Keys
     `winget_id, installed_version, available_version, source`.
     Wird nach jedem Scan aufgerufen und ersetzt den kompletten State des Agents.
+
+    Eine Version, die winget_not_applicable fuer diesen Agent fuehrt, gilt
+    nicht als verfuegbar (available_version NULL): kein Kiosk-Angebot, kein
+    Rollout-Ziel. Ein Eintrag, dessen Version nicht mehr angeboten wird (eine
+    neuere ist da, oder gar keine), faellt dabei weg.
     """
+    import winget_catalog  # lazy: kein Import-Zyklus beim Start
     async with _db() as db:
+        marks: dict[str, str] = {}
+        async with db.execute(
+            "SELECT winget_id, version FROM winget_not_applicable WHERE agent_id = ?",
+            (agent_id,),
+        ) as cur:
+            for wid, ver in await cur.fetchall():
+                marks[str(wid).casefold()] = ver
+        held: set[str] = set()
+
+        def _available(r: dict):
+            av = r.get("available_version")
+            key = str(r["winget_id"]).casefold()
+            if av and key in marks and winget_catalog.versions_equivalent(av, marks[key]):
+                held.add(key)
+                return None
+            return av
+
         await db.execute(
             "DELETE FROM agent_winget_state WHERE agent_id = ?", (agent_id,)
         )
@@ -3247,13 +3284,48 @@ async def replace_agent_winget_state(
                         agent_id,
                         r["winget_id"],
                         r.get("installed_version"),
-                        r.get("available_version"),
+                        _available(r),
                         r.get("source"),
                     )
                     for r in rows
                 ],
             )
+        for key in marks.keys() - held:
+            await db.execute(
+                "DELETE FROM winget_not_applicable WHERE agent_id = ? AND winget_id = ? COLLATE NOCASE",
+                (agent_id, key),
+            )
         await db.commit()
+
+
+async def mark_winget_not_applicable(agent_id: str, winget_id: str) -> str | None:
+    """Merkt sich die gerade angebotene Version von winget_id als „passt nicht
+    zu diesem System" fuer agent_id und nimmt das Angebot sofort zurueck
+    (available_version NULL, bis zum naechsten Scan haelt es
+    replace_agent_winget_state so). Gibt die Version zurueck, None wenn der
+    Agent fuer das Paket gerade kein Update angeboten bekommt."""
+    async with _db() as db:
+        async with db.execute(
+            "SELECT available_version FROM agent_winget_state "
+            "WHERE agent_id = ? AND winget_id = ? COLLATE NOCASE",
+            (agent_id, winget_id),
+        ) as cur:
+            row = await cur.fetchone()
+        version = row[0] if row else None
+        if not version:
+            return None
+        await db.execute(
+            "INSERT INTO winget_not_applicable (agent_id, winget_id, version) VALUES (?, ?, ?) "
+            "ON CONFLICT(agent_id, winget_id) DO UPDATE SET version = excluded.version, created_at = datetime('now')",
+            (agent_id, winget_id, version),
+        )
+        await db.execute(
+            "UPDATE agent_winget_state SET available_version = NULL "
+            "WHERE agent_id = ? AND winget_id = ? COLLATE NOCASE",
+            (agent_id, winget_id),
+        )
+        await db.commit()
+        return version
 
 
 async def get_agent_winget_state(agent_id: str) -> dict[str, dict]:
@@ -3984,6 +4056,10 @@ async def cleanup_winget_state_for_package(package_name: str):
     async with _db() as db:
         await db.execute(
             "DELETE FROM agent_winget_state WHERE winget_id = ? COLLATE NOCASE",
+            (package_name,),
+        )
+        await db.execute(
+            "DELETE FROM winget_not_applicable WHERE winget_id = ? COLLATE NOCASE",
             (package_name,),
         )
         await db.commit()

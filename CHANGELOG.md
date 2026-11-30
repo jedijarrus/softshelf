@@ -34,6 +34,25 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **winget-Update „passt nicht zu diesem System“ wird wiederholt statt
+  täglich neu angeboten.** Lehnt winget ein vorhandenes Update ab („does not
+  apply to your system or requirements“, Exit -1978335189), versucht der
+  Server es einmal ohne `--scope machine` und dann zusätzlich mit
+  `--locale en-US`. Belegt an draw.io 32.4.1 → 32.7.4 (das neue Manifest
+  nennt für den NSIS-Installer keine Scope mehr, `--scope machine` verwarf
+  ihn) und Parallels Client 21.2 → 22.0 (winget hielt die Sprache des
+  deutschen MSI fest, das Manifest bietet nur en-US; der Installer enthält
+  Deutsch, die Produktsprache bleibt 1031). Scheitert auch die zweite
+  Wiederholung, bekommt der Rechner diese Version nicht mehr angeboten, bis
+  eine neuere erscheint (neue Tabelle `winget_not_applicable`, beim Scan in
+  `replace_agent_winget_state` angewandt: kein Kiosk-Angebot, kein
+  Rollout-Ziel). Der erste Versuch steht dann als „erneut versucht“, nicht
+  als Fehler. `_build_winget_command` kennt dafür `locale`.
+- **winget-Update pro Benutzer installierter Programme.** Findet winget unter
+  SYSTEM das Programm nicht („No installed package found matching input
+  criteria“, Exit -1978335212: Bitwarden, Python, IntelliJ, Miro), wiederholt
+  der Server das Update einmal im Kontext des angemeldeten Benutzers – wie
+  seit ffcad9e schon die Deinstallation.
 - **Rolle viewer: Admin-UI wieder bedienbar.** Die Viewer-Sperre im CSS
   deaktivierte Knöpfe über Teilwörter im Klick-Handler und über die Klasse
   `.btn-primary`. Dadurch waren für Viewer auch das Benutzer-Menü

@@ -688,6 +688,9 @@ function Find-WingetExe {
 # Whitelist erlaubter winget-Extra-Flags fuer install_args (Per-Paket-Override).
 # Schliesst alles aus was Shell-Injection oder unsichere Flags ermoeglichen
 # koennte. Erweitern wenn echter Bedarf da ist.
+# Eine winget-Locale fuer --locale (BCP 47: „en-US", „de-DE", „en")
+_WINGET_LOCALE_RE = re.compile(r"[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}")
+
 _WINGET_EXTRA_FLAGS_ALLOWED = {
     "--skip-dependencies",
     "--ignore-security-hash",
@@ -1083,9 +1086,15 @@ def _build_winget_command(
     uninstall_override: str = "",
     force: bool = False,
     timeout_s: int = _WINGET_TIMEOUT_DEFAULT_S,
+    locale: str | None = None,
 ) -> str:
     """
     Baut den PowerShell-Wrapper für winget install/upgrade/uninstall.
+
+    `locale` (nur install/upgrade) haengt `--locale <locale>` an: winget haelt
+    beim Upgrade die Sprache der installierten Version als Anforderung fest
+    (MSI-Language, z. B. 1031); bietet das Manifest nur en-US an, ist das
+    Update sonst „nicht anwendbar" (Parallels Client 21.2 → 22.0).
 
     winget laeuft in einem eigenen PowerShell-Prozess mit Zeitlimit (timeout_s,
     siehe _sfRunWinget). Die Ausgabe kommt dabei laufend als Progress.
@@ -1118,6 +1127,11 @@ def _build_winget_command(
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._\-]{0,49}", version):
             raise HTTPException(status_code=400, detail="Ungültige winget-Version")
         version_arg = f"--version '{version}' "
+    locale_arg = ""
+    if locale and action in ("install", "upgrade"):
+        if not _WINGET_LOCALE_RE.fullmatch(locale):
+            raise HTTPException(status_code=400, detail="Ungültige winget-Locale")
+        locale_arg = f"--locale '{locale}' "
     safe_extra = _sanitize_winget_extra_args(extra_args)
     if action == "uninstall":
         # --force erlaubt uninstall auch bei fehlender ARP-UninstallString
@@ -1143,7 +1157,7 @@ def _build_winget_command(
             f"{action} --id '{safe_id}' --source {source_name} {scope_arg}--silent "
             f"--accept-package-agreements --accept-source-agreements "
             f"--disable-interactivity -h {force_arg}"
-            f"{version_arg}{safe_extra}"
+            f"{version_arg}{locale_arg}{safe_extra}"
         ).strip()
 
     # Selbe Marker-Strategie wie beim choco-Wrapper: wir exitieren IMMER
@@ -1608,6 +1622,10 @@ _WINGET_NO_APPLICABLE_INSTALLER = -1978335216
 # winget ExitCode 0x8A150014 bei uninstall: "kein installiertes Paket gefunden"
 # (bei install/upgrade dagegen „bereits installiert", dort ein Erfolg)
 _WINGET_NO_INSTALLED_PACKAGE = -1978335212
+# Ein Update, das winget fuer dieses System ablehnt (Exit -1978335189, Text in
+# der Ausgabe), und die Locale der zweiten Wiederholung (receive_callback)
+_WINGET_NOT_APPLICABLE_HINT = "does not apply to your system or requirements"
+_WINGET_RETRY_LOCALE = "en-US"
 # action_log-Status eines Versuchs, dem ein Retry folgt: kein Fehler (noch
 # nicht), der Kiosk-Verlauf blendet ihn aus; das Ergebnis traegt der Retry
 _STATUS_RETRIED = "retried"
@@ -3087,6 +3105,116 @@ async def receive_callback(job_id: str, body: CallbackPayload):
             except Exception as e:
                 logger.warning("winget per-user uninstall retry failed: %s", e)
                 await database.complete_action_log(retry_lid, "error", error_summary=str(e)[:300])
+
+    # ── Winget per-user Upgrade Retry ──────────────────────────────
+    # Wie bei der Deinstallation: ein pro Benutzer installiertes Programm
+    # (Bitwarden, Python, Miro …) sieht winget unter SYSTEM nicht — das Update
+    # endet mit „kein installiertes Paket gefunden". Einmal im Kontext des
+    # angemeldeten Users wiederholen. Nicht, wenn schon der erste Versuch dort lief.
+    if (status == "error"
+        and pkg_type == "winget"
+        and entry["action"] == "upgrade"
+        and not retry_scheduled
+        and body.exit_code == _WINGET_NO_INSTALLED_PACKAGE):
+        import json as _json
+        meta = {}
+        try:
+            meta = _json.loads(entry.get("metadata") or "{}")
+        except Exception:
+            pass
+        winget_id = meta.get("winget_id", entry["package_name"])
+        retry_pkg = await database.get_package(winget_id)
+        if (not meta.get("is_retry") and meta.get("winget_scope") != "user"
+                and not _winget_run_as_user(winget_id, retry_pkg)):
+            logger.info("winget per-user upgrade retry: %s auf %s", winget_id, entry["hostname"])
+            inner_cmd = _build_winget_command(
+                "upgrade", winget_id, meta.get("version"), include_scope_machine=False,
+                extra_args=(retry_pkg or {}).get("install_args") or "",
+                process_check=(retry_pkg or {}).get("process_check") or "",
+                display_name=entry.get("display_name") or "",
+                timeout_s=await _winget_timeout_s(retry_pkg),
+            )
+            retry_job = _generate_job_id()
+            retry_cmd = await _build_script_and_bootstrap(inner_cmd, retry_job)
+            retry_meta = _json.dumps({**meta, "winget_id": winget_id, "winget_scope": "user", "is_retry": True})
+            retry_lid = await database.create_action_log(
+                entry["agent_id"], entry["hostname"], entry["package_name"],
+                entry["display_name"], "winget", "upgrade",
+                job_id=retry_job, metadata=retry_meta,
+                workflow_run_id=entry.get("workflow_run_id"),
+                triggered_by=entry.get("triggered_by"),
+            )
+            _spawn_bg(_deliver_command_bg(
+                entry["agent_id"], entry["hostname"], entry["package_name"],
+                entry["display_name"], retry_cmd, "upgrade", "winget",
+                log_id=retry_lid, run_as_user=True,
+            ))
+            retry_scheduled = True
+
+    # ── Winget-Upgrade „passt nicht zu diesem System" ──────────────
+    # winget lehnt ein vorhandenes Update ab („does not apply to your system or
+    # requirements", Exit -1978335189). Belegt sind zwei Ursachen (2026-11-30):
+    # `--scope machine` verwirft Installer, deren Manifest keine Scope mehr nennt
+    # (draw.io 32.7.4), und winget haelt die Sprache der installierten Version
+    # fest (deutsches MSI, Manifest nur en-US: Parallels Client 22.0).
+    # Stufe 1: ohne --scope machine, Stufe 2: zusaetzlich --locale en-US.
+    # Scheitert auch die, bekommt der Rechner diese Version nicht mehr
+    # angeboten, bis eine neuere erscheint (winget_not_applicable).
+    if (status == "error"
+        and pkg_type == "winget"
+        and entry["action"] == "upgrade"
+        and not retry_scheduled
+        and _WINGET_NOT_APPLICABLE_HINT in (body.output or "").lower()):
+        import json as _json
+        meta = {}
+        try:
+            meta = _json.loads(entry.get("metadata") or "{}")
+        except Exception:
+            pass
+        winget_id = meta.get("winget_id", entry["package_name"])
+        stage = int(meta.get("na_stage") or 0)
+        if stage < 2:
+            retry_pkg = await database.get_package(winget_id)
+            as_user = meta.get("winget_scope") == "user" or _winget_run_as_user(winget_id, retry_pkg)
+            logger.info("winget upgrade nicht anwendbar, Retry %d: %s auf %s",
+                        stage + 1, winget_id, entry["hostname"])
+            inner_cmd = _build_winget_command(
+                "upgrade", winget_id, meta.get("version"), include_scope_machine=False,
+                extra_args=(retry_pkg or {}).get("install_args") or "",
+                process_check=(retry_pkg or {}).get("process_check") or "",
+                display_name=entry.get("display_name") or "",
+                timeout_s=await _winget_timeout_s(retry_pkg),
+                locale=_WINGET_RETRY_LOCALE if stage == 1 else None,
+            )
+            retry_job = _generate_job_id()
+            retry_cmd = await _build_script_and_bootstrap(inner_cmd, retry_job)
+            retry_meta = _json.dumps({**meta, "winget_id": winget_id, "na_stage": stage + 1})
+            retry_lid = await database.create_action_log(
+                entry["agent_id"], entry["hostname"], entry["package_name"],
+                entry["display_name"], "winget", "upgrade",
+                job_id=retry_job, metadata=retry_meta,
+                workflow_run_id=entry.get("workflow_run_id"),
+                triggered_by=entry.get("triggered_by"),
+            )
+            _spawn_bg(_deliver_command_bg(
+                entry["agent_id"], entry["hostname"], entry["package_name"],
+                entry["display_name"], retry_cmd, "upgrade", "winget",
+                log_id=retry_lid, run_as_user=as_user,
+            ))
+            retry_scheduled = True
+        else:
+            held = await database.mark_winget_not_applicable(entry["agent_id"], winget_id)
+            if held:
+                error_summary = (
+                    f"{error_summary or 'Update nicht anwendbar.'} Version {held} wird diesem "
+                    f"Rechner nicht mehr angeboten, bis eine neuere erscheint."
+                )
+                await database.complete_action_log(
+                    entry["id"], "error", exit_code=body.exit_code,
+                    error_summary=error_summary, stdout=body.output or None,
+                )
+                logger.info("winget %s %s auf %s als nicht anwendbar gemerkt",
+                            winget_id, held, entry["hostname"])
 
     # Ein Versuch, dem ein Retry folgt, ist noch kein Fehler: als
     # „erneut versucht" ablegen (der Kiosk-Verlauf blendet ihn aus, das
