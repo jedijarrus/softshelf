@@ -1626,6 +1626,11 @@ _WINGET_NO_INSTALLED_PACKAGE = -1978335212
 # der Ausgabe), und die Locale der zweiten Wiederholung (receive_callback)
 _WINGET_NOT_APPLICABLE_HINT = "does not apply to your system or requirements"
 _WINGET_RETRY_LOCALE = "en-US"
+# Ein Update mit anderer Installer-Technologie als die installierte Version
+# (Exit 0x8A15008E, Text in der Ausgabe): winget verlangt Deinstallieren und
+# Neuinstallieren (receive_callback)
+_WINGET_INSTALL_TECH_MISMATCH = -1978335090
+_WINGET_TECH_MISMATCH_HINT = "install technology is different"
 # action_log-Status eines Versuchs, dem ein Retry folgt: kein Fehler (noch
 # nicht), der Kiosk-Verlauf blendet ihn aus; das Ergebnis traegt der Retry
 _STATUS_RETRIED = "retried"
@@ -3215,6 +3220,41 @@ async def receive_callback(job_id: str, body: CallbackPayload):
                 )
                 logger.info("winget %s %s auf %s als nicht anwendbar gemerkt",
                             winget_id, held, entry["hostname"])
+
+    # ── Winget-Upgrade mit anderer Installer-Technologie ───────────
+    # Das Manifest der neuen Version nennt einen anderen Installer-Typ als die
+    # installierte (Exit -1978335090, „install technology is different").
+    # winget verlangt Deinstallieren und Neuinstallieren - das ist kein sicherer
+    # Automatismus: steht die neue Version etwa als „portable" im Katalog,
+    # die installierte als „exe", legte eine Neuinstallation nur den Installer
+    # als portables Programm ab und das Programm waere weg. Kein Retry: der
+    # Rechner bekommt diese Version nicht mehr angeboten, bis eine neuere
+    # erscheint (winget_not_applicable, wie bei „passt nicht zu diesem System").
+    if (status == "error"
+        and pkg_type == "winget"
+        and entry["action"] == "upgrade"
+        and not retry_scheduled
+        and (body.exit_code == _WINGET_INSTALL_TECH_MISMATCH
+             or _WINGET_TECH_MISMATCH_HINT in (body.output or "").lower())):
+        import json as _json
+        meta = {}
+        try:
+            meta = _json.loads(entry.get("metadata") or "{}")
+        except Exception:
+            pass
+        winget_id = meta.get("winget_id", entry["package_name"])
+        held = await database.mark_winget_not_applicable(entry["agent_id"], winget_id)
+        if held:
+            error_summary = (
+                f"{error_summary or 'Update mit anderer Installer-Technologie.'} Version {held} "
+                f"wird diesem Rechner nicht mehr angeboten, bis eine neuere erscheint."
+            )
+            await database.complete_action_log(
+                entry["id"], "error", exit_code=body.exit_code,
+                error_summary=error_summary, stdout=body.output or None,
+            )
+            logger.info("winget %s %s auf %s: andere Installer-Technologie, als nicht anwendbar gemerkt",
+                        winget_id, held, entry["hostname"])
 
     # Ein Versuch, dem ein Retry folgt, ist noch kein Fehler: als
     # „erneut versucht" ablegen (der Kiosk-Verlauf blendet ihn aus, das

@@ -34,6 +34,16 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **winget-Update mit anderer Installer-Technologie wird nicht mehr täglich
+  angeboten.** Nennt das Manifest der neuen Version einen anderen
+  Installer-Typ als die installierte („install technology is different“,
+  Exit -1978335090), verlangt winget Deinstallieren und Neuinstallieren. Das
+  macht der Server bewusst nicht von selbst: Steht die neue Version etwa als
+  `portable` im Katalog (die installierte als `exe`), legte eine Neuinstallation nur
+  den Installer ab und das Programm wäre weg. Stattdessen bekommt der Rechner
+  diese Version nicht mehr angeboten, bis eine neuere erscheint
+  (`winget_not_applicable`, wie bei „passt nicht zu diesem System“); der
+  Fehler im Protokoll sagt das dazu.
 - **winget-Update „passt nicht zu diesem System“ wird wiederholt statt
   täglich neu angeboten.** Lehnt winget ein vorhandenes Update ab („does not
   apply to your system or requirements“, Exit -1978335189), versucht der
