@@ -2173,8 +2173,9 @@ async def push_update(name: str, stage: str = "all"):
       - custom: Reinstall der current-Version auf allen NICHT-current Agents
       - winget: upgrade auf allen Agents wo agent_winget_state.available_version
                 gesetzt ist
-      - choco:  install (choco install ist idempotent und macht upgrade) auf
-                allen Agents wo agent_choco_state.available_version gesetzt ist
+      - choco:  upgrade (choco install aktualisiert ein installiertes Paket
+                nicht) auf allen Agents wo agent_choco_state.available_version
+                gesetzt ist
 
     Geht durch den shared dispatch_install_for_agent/upgrade-Helper, damit
     scope, version-pin und soft-error-detection konsistent bleiben.

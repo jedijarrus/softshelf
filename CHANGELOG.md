@@ -34,6 +34,19 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **choco-Updates installieren wirklich.** Kiosk-„Updaten“, Push-Update und
+  Rollouts schickten für choco-Pakete Chocolatey v2.7.5
+Package name is required. Please pass at least one package name to install.; choco aktualisiert ein
+  installiertes Paket damit nicht, sondern meldet „already installed … try
+  upgrade“ mit Exit 0 — der Lauf galt als erfolgreich, die alte Version blieb.
+  Meldet der Scan ein Update, läuft jetzt Chocolatey v2.7.5
+Package name is required. Please pass at least one package name to upgrade. (mit gepinnter
+  Version, falls gesetzt); Reinstall bleibt Chocolatey v2.7.5
+Package name is required. Please pass at least one package name to install., eine
+  Neuinstallation Chocolatey v2.7.5
+Package name is required. Please pass at least one package name to install.. „… is the latest version available“ gilt
+  als Erfolg, ein per Chocolatey v2.7.5 festgehaltenes Paket als Fehler.
+
 - **winget-Update mit anderer Installer-Technologie wird nicht mehr täglich
   angeboten.** Nennt das Manifest der neuen Version einen anderen
   Installer-Typ als die installierte („install technology is different“,

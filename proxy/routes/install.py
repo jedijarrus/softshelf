@@ -1558,6 +1558,14 @@ _CHOCO_SOFT_ERROR_PATTERNS: list[tuple[str, str]] = [
         "Choco meldet das Paket als nicht installiert — entweder schon entfernt, oder als Metapaket nur ein Marker für eine andere Choco-Variante (z.B. 'vlc' vs 'vlc.install').",
     ),
     (
+        "is pinned",
+        "Das Paket ist auf dem Gerät per 'choco pin' festgehalten und wird nicht aktualisiert.",
+    ),
+    (
+        "the upgrade of",
+        "Choco-Update fehlgeschlagen — siehe Choco-Log auf dem Agent (C:\\ProgramData\\chocolatey\\logs\\chocolatey.log).",
+    ),
+    (
         "the install of",
         "Choco-Install fehlgeschlagen — siehe Choco-Log auf dem Agent (C:\\ProgramData\\chocolatey\\logs\\chocolatey.log).",
     ),
@@ -1565,7 +1573,7 @@ _CHOCO_SOFT_ERROR_PATTERNS: list[tuple[str, str]] = [
 
 # Pattern für „Chocolatey installed X/Y packages" wo X < Y (partial success)
 _CHOCO_PARTIAL_RE = re.compile(
-    r"chocolatey\s+(?:installed|uninstalled)\s+(\d+)/(\d+)\s+packages?"
+    r"chocolatey\s+(?:installed|upgraded|uninstalled)\s+(\d+)/(\d+)\s+packages?"
 )
 
 
@@ -1588,8 +1596,12 @@ def _detect_choco_soft_error(output: str, exit_code: int | None) -> str | None:
     # Partial success: „Chocolatey uninstalled 1/2 packages" — exit ist 0
     # weil mindestens eines erfolgreich war, aber wir wollen den User
     # informieren dass nicht alles weg ist.
-    # "already installed" ist kein Fehler — Software ist da
+    # "already installed" ist kein Fehler — Software ist da (nur bei
+    # `choco install`; ein Update laeuft ueber `choco upgrade`)
     if "already installed" in lower:
+        return None
+    # `choco upgrade` auf ein aktuelles Paket: „upgraded 0/1", aber kein Fehler
+    if "is the latest version available" in lower:
         return None
 
     m = _CHOCO_PARTIAL_RE.search(lower)
@@ -1639,6 +1651,26 @@ _STATUS_RETRIED = "retried"
 _CHOCO_VERSION_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._\-+]{0,49}$")
 
 
+async def _choco_action(
+    agent_id: str, package_name: str, *,
+    version_pin: str | None = None, force: bool = False,
+) -> str:
+    """install oder upgrade fuer ein choco-Paket — analog zum winget-Pfad:
+    upgrade, wenn der Scan das Paket installiert UND mit verfuegbarem Update
+    meldet. Reinstall (force) bleibt install --force. Steht das Paket schon
+    auf der gepinnten Version, bleibt es beim (no-op) install."""
+    if force:
+        return "install"
+    st = (await database.get_agent_choco_state(agent_id)).get(package_name.lower())
+    if not (st and st.get("installed_version") and st.get("available_version")):
+        return "install"
+    if version_pin:
+        from winget_catalog import versions_equivalent
+        if versions_equivalent(st["installed_version"], version_pin):
+            return "install"
+    return "upgrade"
+
+
 def _build_choco_command(
     action: str, package_name: str, version: str | None = None,
     force: bool = False,
@@ -1648,10 +1680,14 @@ def _build_choco_command(
     via Tactical run_command als SYSTEM ausgeführt, output kommt zurück
     damit wir Soft-Errors detecten und im UI zeigen können.
 
-    Optional version pin (nur bei install): erzwingt eine bestimmte choco-
+    Optional version pin (install/upgrade): erzwingt eine bestimmte choco-
     Paket-Version via `--version=...`.
+
+    upgrade: `choco install` aktualisiert ein installiertes Paket NICHT —
+    es meldet nur „already installed ... try upgrade" mit Exit 0. Ein Update
+    braucht deshalb `choco upgrade`.
     """
-    if action not in ("install", "uninstall", "downgrade"):
+    if action not in ("install", "upgrade", "uninstall", "downgrade"):
         raise ValueError(f"unsupported choco action: {action}")
     if not _CHOCO_NAME_RE.fullmatch(package_name):
         raise HTTPException(status_code=400, detail=f"Ungültiger choco-Paketname: {package_name!r}")
@@ -1670,6 +1706,9 @@ def _build_choco_command(
         force_arg = " --force" if (force or action == "downgrade") else ""
         downgrade_arg = " --allow-downgrade" if action == "downgrade" else ""
         choco_args = f"install '{safe}' -y --no-progress --limit-output{force_arg}{downgrade_arg}{ver_arg}"
+    elif action == "upgrade":
+        ver_arg = f" --version='{version}'" if version else ""
+        choco_args = f"upgrade '{safe}' -y --no-progress --limit-output{ver_arg}"
     else:
         # --remove-dependencies (-x) entfernt zusätzlich alle Sub-Pakete die
         # NUR von diesem Paket benötigt wurden. Wichtig für Metapakete wie
@@ -1938,6 +1977,10 @@ async def install_package(
     else:
         if not _is_safe_package_name(body.package_name):
             raise HTTPException(status_code=400, detail="Ungültiger Paketname")
+        if ptype == "choco":
+            action = await _choco_action(
+                agent_id, body.package_name, version_pin=pkg.get("version_pin"),
+            )
         if ptype == "plugin" and not pkg.get("sha256"):
             raise HTTPException(status_code=500, detail="Plugin-Paket ohne Datei-Hash")
         if ptype == "custom" and not pkg.get("sha256"):
@@ -2612,24 +2655,21 @@ async def dispatch_install_for_agent(
     else:
         if not _is_safe_package_name(package_name):
             raise HTTPException(status_code=400, detail="Ungültiger Paketname")
-        inner_cmd = _build_choco_command(
-            "install", package_name,
-            version=version_pin or pkg.get("version_pin"),
-            force=force,
-        )
+        ver = version_pin or pkg.get("version_pin")
+        action = await _choco_action(agent_id, package_name, version_pin=ver, force=force)
+        inner_cmd = _build_choco_command(action, package_name, version=ver, force=force)
         job_id = _generate_job_id()
         cmd = await _build_script_and_bootstrap(inner_cmd, job_id)
         log_id = await _register_or_reuse_log(
             existing_log_id, agent_id=agent_id, hostname=hostname,
             package_name=package_name, display_name=pkg["display_name"],
-            pkg_type="choco", action="install", job_id=job_id,
+            pkg_type="choco", action=action, job_id=job_id,
             workflow_run_id=workflow_run_id, triggered_by=triggered_by,
         )
         _spawn_bg(_deliver_command_bg(
             agent_id, hostname, package_name, pkg["display_name"],
-            cmd, "install", "choco", log_id=log_id,
+            cmd, action, "choco", log_id=log_id,
         ))
-        action = "install"
 
     return {"action": action, "package_name": package_name, "type": ptype}
 
@@ -2641,8 +2681,8 @@ async def dispatch_upgrade_for_agent(
     version_pin: str | None = None,
     triggered_by: str | None = None,
 ) -> dict:
-    """Spawned eine reine Upgrade-Operation. Fuer winget = upgrade-action,
-    fuer choco = install (idempotent, nimmt latest), fuer custom = install
+    """Spawned eine reine Upgrade-Operation. Fuer winget/choco = upgrade, wenn
+    der Scan ein Update meldet (sonst install), fuer custom = install
     mit der aktuellen current_version_id (zaehlt als push-update).
 
     version_pin: vom Rollout eingefrorene target_version — damit alle Ringe
