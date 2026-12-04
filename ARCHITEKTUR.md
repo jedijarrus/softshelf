@@ -88,6 +88,7 @@ Background-Jobs. Auf dem Host unter `/opt/softshelf/`.
 | `choco_scanner.py` | Per-Agent choco-Inventur. |
 | `inventory_scan.py` | Laufende Flotten-Inventur alle 15 Min: Online-Status aus dem RMM (`list_online_agent_ids`), Fälligkeit über `agent_scan_meta.auto_scan_at` / `auto_scan_failures`. |
 | `winget_enrichment.py` | Täglich 02:30: Tactical-Software ↔ winget-Catalog Matching. |
+| `winupdate_sync.py` | Stündlich: Windows-Update-Stand der registrierten Agents aus dem RMM (`get_winupdates`) nach `agent_winupdates`; Nach-Abgleich nach Suche/Installation. |
 | `middleware/csrf.py` | CSRF-Schutz für state-changing Methoden. |
 | `middleware/rate_limit.py` | Per-IP Rate-Limiting mit separaten Buckets für Login / Admin-API / Register. |
 | `middleware/audit_logger.py` | HTTP-Request-Log. |
@@ -192,6 +193,16 @@ agent_winget_state        -- Winget-Inventur
 agent_choco_state         -- Analog zu winget
   agent_id, choco_name PK
   ...
+
+agent_winupdates          -- Windows-Updates aus dem RMM (winupdate_sync.py)
+  agent_id, update_id PK  -- update_id = ID im RMM
+  kb, title, severity, categories, installed, downloaded,
+  action (approve|ignore|nothing|inherit), result (n/a|success|failed),
+  date_installed (Zeitzone des RMM), info_url
+
+agent_winupdate_meta      -- Abgleich-Stand + letzte Aktion pro Agent
+  agent_id PK, synced_at, status (ok|forbidden|not_found|error), error,
+  action (scan|install), action_at, action_by
 
 agent_scan_meta           -- Per-Agent Scan/Action-Metadaten
   agent_id               PK
@@ -740,6 +751,7 @@ Retry-Callback advanced dann selbst.
 | `winget_catalog_refresh` | Cron 01:30 | Download `source.msix` |
 | `inventory_scan` | Intervall 15 Min | Software-Inventur winget + choco (`inventory_scan.py`): Agents, die im RMM online und fällig sind — 1× am Tag (20 h), Fehlschlag nach 2 h erneut, ab 7 Fehlschlägen alle 24 h; max. 30 pro Lauf |
 | `winget_enrichment` | Cron 02:30 | Tactical-Software ↔ Catalog (alle registrierten Agents, Software-Liste liegt in Tactical) |
+| `winupdate_sync` | Intervall 60 Min (erster Lauf 2 Min nach Start) | Windows-Update-Stand aller registrierten Agents aus dem RMM. Bei HTTP 403 (Berechtigung „Manage Windows Updates“ fehlt) Abbruch nach dem ersten Agent, Status `forbidden` |
 | `profile_autoupdate` | Cron 03:00 | Profile mit `auto_update=1` |
 | `scheduled_jobs_tick` | Intervall 1 Min | Wartungsfenster |
 | `rollout_auto_advance` | Intervall 15 Min | Phasen-Advancement (per-Paket) |
@@ -818,6 +830,18 @@ Alle mit `max_instances=1, coalesce=True`.
 - `POST /agents/{id}/update-all` *(operator OK)*
 - `POST /agents/{id}/install-bulk` *(operator OK)*
 - `PATCH /agents/{id}/ring`, `POST /agents/{id}/revoke`, `/ban`, `/unban`, `DELETE /agents/{id}` — admin-only
+
+**Windows-Updates (Stand aus dem RMM):**
+- `GET /winupdates` — pro Agent offene Updates nach Schweregrad, fehlgeschlagene, letzte Installation, `needs_reboot`/RMM-Status (60-s-Cache der Agent-Liste), `permission` ok|missing|unknown
+- `GET /winupdates/by-update` — offene Updates nach KB gruppiert
+- `GET /winupdates/agent/{id}` — alle Updates eines Agents
+- `POST /winupdates/sync`, `POST /winupdates/agent/{id}/sync` — Abgleich *(operator OK)*
+- `POST /winupdates/agent/{id}/scan`, `/install` — im RMM anstoßen, nur wenn dort online (sonst 409) *(operator OK)*
+- `POST /winupdates/install-all` — alle Agents mit offenen Updates, die online sind *(operator OK)*
+
+Freigeben/Ignorieren einzelner Updates gibt es nicht: das RMM setzt vor jeder
+Installation alle Updates, deren Schweregrad die Patch-Policy freigibt, wieder
+auf `approve` (auch ignorierte).
 
 **Workflows (admin-only):**
 - `GET /workflows` — Liste aller Workflows
@@ -961,6 +985,7 @@ Signatur. Kernfunktionen:
 | `get_installed_software(agent_id)` | Software-Inventur (winget-Enrichment, custom-Detection) |
 | `find_agent_by_hostname(host)` | Setup-Register-Flow |
 | `check_agent_status(agent_id)` | Pre-Flight-Check vor Dispatch |
+| `get_agent_patch_flags()`, `get_winupdates(agent_id)`, `scan_winupdates`, `install_winupdates` | Tab „Windows Updates“ (optional; ohne sie meldet der Abgleich `error`) |
 
 ### Schritte fuer einen Wechsel
 

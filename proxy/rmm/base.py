@@ -91,3 +91,23 @@ class RMMClient(Protocol):
 
         Returnt mindestens {"online": bool, "last_seen": iso8601 | None}.
         """
+
+    # ── Windows-Updates (optional) ──────────────────────────────────────────
+    # Fuer den Tab "Windows Updates". Ein Backend ohne Patch-Verwaltung laesst
+    # sie weg; der Abgleich (winupdate_sync.py) meldet dann "nicht verfuegbar".
+
+    async def get_agent_patch_flags(self) -> dict[str, dict] | None:
+        """{agent_id: {status, needs_reboot, patches_pending}} fuer alle Agents.
+        None bei API-Fehler."""
+
+    async def get_winupdates(self, agent_id: str) -> list[dict]:
+        """Alle bekannten Windows-Updates des Agents. Pro Eintrag: id, kb,
+        title, severity, categories, installed, downloaded, action, result,
+        date_installed. Wirft RMMPermissionError wenn das RMM den Zugriff
+        verweigert."""
+
+    async def scan_winupdates(self, agent_id: str) -> str:
+        """Windows-Update-Suche auf dem Agent anstossen (fire-and-forget)."""
+
+    async def install_winupdates(self, agent_id: str) -> str:
+        """Freigegebene Windows-Updates auf dem Agent installieren (fire-and-forget)."""

@@ -27,9 +27,9 @@ Siehe ARCHITEKTUR.md "RMM-Backend austauschen" fuer vollstaendige Anleitung.
 """
 
 from rmm.base import RMMClient
-from tactical_client import TacticalClient, get_queue_status
+from tactical_client import RMMPermissionError, TacticalClient, get_queue_status
 
-__all__ = ["RMMClient", "get_rmm_client", "get_queue_status"]
+__all__ = ["RMMClient", "RMMPermissionError", "get_rmm_client", "get_queue_status"]
 
 
 def get_rmm_client() -> RMMClient:

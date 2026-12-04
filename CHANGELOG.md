@@ -11,6 +11,20 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Added
 
+- **Tab „Windows Updates“.** Unter Flotte: pro registriertem Rechner die
+  offenen Windows-Updates aus dem RMM, nach Schweregrad, mit
+  fehlgeschlagenen, letzter Installation, „Neustart nötig“ und Online-Status.
+  Kacheln und Filter (offen, kritisch, Neustart, fehlgeschlagen), Zeile
+  aufklappen zeigt die KBs. Umschalter „Updates“ gruppiert nach KB mit den
+  betroffenen Rechnern. „Suchen“ und „Installieren“ pro Rechner sowie „Alle
+  installieren“ stoßen das im RMM an (nur Rechner, die dort online sind);
+  Freigabe, Zeitplan und Neustart bleiben bei der Patch-Policy des RMM. Den
+  Stand holt ein stündlicher Abgleich (`winupdate_sync.py`, Tabellen
+  `agent_winupdates` / `agent_winupdate_meta`), nach Suche/Installation wird
+  der Rechner zusätzlich verzögert nachgezogen. Das Agent-Detail hat einen
+  eigenen Abschnitt „Windows Updates“. Voraussetzung: Der API-Key braucht im
+  RMM die Berechtigung „Manage Windows Updates“, sonst zeigt der Tab einen
+  Hinweis und nur die Flags aus der Agent-Liste.
 - **Startseite: offene Updates pro Rechner.** Neues Panel unter den KPIs:
   jeder Rechner mit offenen Updates, die meisten zuerst, mit Ring,
   Online-Status, den betroffenen Programmen (freigegeben / nicht

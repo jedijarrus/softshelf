@@ -34,6 +34,7 @@ import plugin_hosts
 import winget_catalog
 import winget_enrichment
 import winget_scanner
+import winupdate_sync
 from winget_catalog import is_os_managed
 from config import (
     RUNTIME_KEYS,
@@ -42,7 +43,7 @@ from config import (
     runtime_value,
     validate_runtime_value,
 )
-from rmm import get_rmm_client
+from rmm import RMMPermissionError, get_rmm_client
 
 router = APIRouter()
 logger = logging.getLogger("softshelf.admin")
@@ -5511,6 +5512,215 @@ async def update_all_agents(admin: dict = Depends(_require_admin)):
     return {"ok": True, "agents": len(plan), "updates": n_updates,
             "staged_skipped": staged_skipped, "message": msg}
 
+
+# ── Windows-Updates (Stand aus dem RMM, siehe winupdate_sync.py) ─────────────
+# Das RMM verwaltet Freigabe, Zeitplan und Neustart selbst. Softshelf zeigt den
+# Stand der registrierten Agents und stoesst Suche/Installation an. Beides ist
+# im RMM fire-and-forget; das Ergebnis holt ein verzoegerter Abgleich.
+
+_WU_PERMISSION_HINT = (
+    "Dem RMM-API-Key fehlt die Berechtigung 'Manage Windows Updates'."
+)
+
+
+def _wu_actor(admin: dict | None) -> str:
+    return (admin or {}).get("username") or "admin"
+
+
+async def _wu_flags() -> dict[str, dict] | None:
+    try:
+        return await get_rmm_client().get_agent_patch_flags()
+    except Exception as e:
+        logger.warning("winupdates: RMM-Agentliste nicht abrufbar: %s", e)
+        return None
+
+
+async def _wu_agent_or_404(agent_id: str) -> dict:
+    if not _AGENT_ID_RE.fullmatch(agent_id):
+        raise HTTPException(status_code=400, detail="Ungültige Agent-ID")
+    agent = await database.get_agent(agent_id)
+    if not agent or await database.is_agent_banned(agent_id):
+        raise HTTPException(status_code=404, detail="Agent nicht gefunden")
+    return agent
+
+
+@router.get("/admin/api/winupdates", dependencies=[Depends(_require_admin)])
+async def winupdates_overview():
+    """Pro registriertem Agent: offene Windows-Updates (nach Schweregrad),
+    fehlgeschlagene, letzte Installation, Neustart noetig, RMM-Status."""
+    rows = await database.get_winupdates_overview()
+    flags = await _wu_flags()
+    last = await database.get_winupdate_last_sync()
+    if not last:
+        permission = "unknown"
+    elif last.get("status") == "forbidden":
+        permission = "missing"
+    else:
+        permission = "ok"
+    totals = {"agents": len(rows), "agents_open": 0, "updates_open": 0,
+              "critical": 0, "failed": 0, "needs_reboot": 0}
+    for r in rows:
+        f = (flags or {}).get(r["agent_id"])
+        r["rmm_status"] = f["status"] if f else None
+        r["needs_reboot"] = bool(f and f["needs_reboot"])
+        r["patches_pending"] = bool(f and f["patches_pending"])
+        if r["open"]:
+            totals["agents_open"] += 1
+        totals["updates_open"] += r["open"]
+        totals["critical"] += r["critical"]
+        totals["failed"] += r["failed"]
+        if r["needs_reboot"]:
+            totals["needs_reboot"] += 1
+    return {
+        "permission": permission,
+        "rmm_available": flags is not None,
+        "syncing": winupdate_sync.is_running(),
+        "last_sync_at": last.get("synced_at") if last else None,
+        "agents": rows,
+        "totals": totals,
+    }
+
+
+@router.get("/admin/api/winupdates/by-update", dependencies=[Depends(_require_admin)])
+async def winupdates_by_update():
+    """Offene Updates ueber alle registrierten Agents, gruppiert nach KB."""
+    return {"updates": await database.get_winupdates_by_kb()}
+
+
+@router.get("/admin/api/winupdates/agent/{agent_id}", dependencies=[Depends(_require_admin)])
+async def winupdates_agent(agent_id: str):
+    agent = await _wu_agent_or_404(agent_id)
+    flags = await _wu_flags()
+    f = (flags or {}).get(agent_id)
+    return {
+        "agent_id": agent_id,
+        "hostname": agent.get("hostname"),
+        "meta": await database.get_winupdate_meta(agent_id) or {},
+        "rmm_status": f["status"] if f else None,
+        "needs_reboot": bool(f and f["needs_reboot"]),
+        "updates": await database.get_agent_winupdates(agent_id),
+    }
+
+
+@router.post("/admin/api/winupdates/sync", dependencies=[Depends(_require_admin)])
+async def winupdates_sync_all():
+    """Abgleich aller Agents sofort starten (laeuft im Hintergrund)."""
+    if winupdate_sync.is_running():
+        return {"ok": True, "started": False, "message": "Abgleich läuft bereits"}
+    _spawn_bg(winupdate_sync.run_sync())
+    return {"ok": True, "started": True, "message": "Abgleich gestartet"}
+
+
+@router.post("/admin/api/winupdates/agent/{agent_id}/sync", dependencies=[Depends(_require_admin)])
+async def winupdates_sync_agent(agent_id: str):
+    """Einen Agent sofort abgleichen (ein RMM-Call, synchron)."""
+    await _wu_agent_or_404(agent_id)
+    status = await winupdate_sync.sync_agent(agent_id)
+    if status == "forbidden":
+        raise HTTPException(status_code=502, detail=_WU_PERMISSION_HINT)
+    if status != "ok":
+        raise HTTPException(status_code=502, detail=f"Abgleich fehlgeschlagen ({status})")
+    return {"ok": True}
+
+
+async def _wu_trigger(agent_id: str, action: str, actor: str) -> None:
+    """Suche/Installation im RMM ausloesen. Wirft HTTPException mit lesbarem
+    Grund. Merkt die Aktion und plant den Nach-Abgleich."""
+    tc = get_rmm_client()
+    try:
+        if action == "scan":
+            await tc.scan_winupdates(agent_id)
+        else:
+            await tc.install_winupdates(agent_id)
+    except RMMPermissionError:
+        raise HTTPException(status_code=502, detail=_WU_PERMISSION_HINT)
+    except httpx.HTTPStatusError as e:
+        code = e.response.status_code
+        logger.warning("winupdates %s %s: HTTP %s", action, agent_id[:12], code)
+        raise HTTPException(status_code=502, detail=f"RMM antwortet mit HTTP {code}")
+    except Exception:
+        logger.exception("winupdates %s %s fehlgeschlagen", action, agent_id[:12])
+        raise HTTPException(status_code=502, detail="RMM nicht erreichbar")
+    await database.record_winupdate_action(agent_id, action, actor)
+    delays = winupdate_sync.SCAN_RESYNC_S if action == "scan" else winupdate_sync.INSTALL_RESYNC_S
+    _spawn_bg(winupdate_sync.resync_later(agent_id, delays))
+
+
+async def _wu_require_online(agent_id: str) -> None:
+    """Das RMM schickt Suche/Installation ohne Zustellgarantie — an einen
+    Offline-Agent geht der Befehl verloren. Deshalb vorher pruefen."""
+    flags = await _wu_flags()
+    if flags is None:
+        return  # RMM-Liste nicht lesbar → der eigentliche Call meldet den Fehler
+    f = flags.get(agent_id)
+    if not f:
+        raise HTTPException(status_code=409, detail="Rechner ist im RMM nicht bekannt")
+    if f["status"] != "online":
+        raise HTTPException(status_code=409, detail="Rechner ist im RMM nicht online")
+
+
+@router.post("/admin/api/winupdates/agent/{agent_id}/scan", dependencies=[Depends(_require_admin)])
+async def winupdates_scan(agent_id: str, admin: dict = Depends(_require_admin)):
+    agent = await _wu_agent_or_404(agent_id)
+    await _wu_require_online(agent_id)
+    await _wu_trigger(agent_id, "scan", _wu_actor(admin))
+    return {"ok": True, "message": f"{agent['hostname']}: Update-Suche gestartet"}
+
+
+@router.post("/admin/api/winupdates/agent/{agent_id}/install", dependencies=[Depends(_require_admin)])
+async def winupdates_install(agent_id: str, admin: dict = Depends(_require_admin)):
+    agent = await _wu_agent_or_404(agent_id)
+    await _wu_require_online(agent_id)
+    await _wu_trigger(agent_id, "install", _wu_actor(admin))
+    logger.info("winupdates install auf %s von %s", agent["hostname"], _wu_actor(admin))
+    return {"ok": True, "message": f"{agent['hostname']}: Installation gestartet"}
+
+
+async def _wu_install_all_bg(targets: list[tuple[str, str]], actor: str) -> None:
+    done = 0
+    for agent_id, hostname in targets:
+        try:
+            await _wu_trigger(agent_id, "install", actor)
+            done += 1
+        except HTTPException as e:
+            logger.warning("winupdates install-all: %s: %s", hostname, e.detail)
+            if e.detail == _WU_PERMISSION_HINT:
+                break
+        await asyncio.sleep(0.5)
+    logger.info("winupdates install-all von %s: %d von %d Rechnern gestartet",
+                actor, done, len(targets))
+
+
+@router.post("/admin/api/winupdates/install-all", dependencies=[Depends(_require_admin)])
+async def winupdates_install_all(admin: dict = Depends(_require_admin)):
+    """Installation auf allen registrierten Agents mit offenen Updates, die im
+    RMM online sind. Offline-Rechner werden ausgelassen (siehe _wu_require_online)."""
+    flags = await _wu_flags()
+    if flags is None:
+        raise HTTPException(status_code=502, detail="RMM-Agentliste nicht abrufbar")
+    targets: list[tuple[str, str]] = []
+    offline = 0
+    for r in await database.get_winupdates_overview():
+        f = flags.get(r["agent_id"])
+        if not (r["open"] or (f and f["patches_pending"])):
+            continue
+        if not f or f["status"] != "online":
+            offline += 1
+            continue
+        targets.append((r["agent_id"], r["hostname"]))
+    actor = _wu_actor(admin)
+    if targets:
+        _spawn_bg(_wu_install_all_bg(targets, actor))
+    n = len(targets)
+    if n:
+        msg = f"Installation auf {n} Rechner{'' if n == 1 else 'n'} gestartet"
+        if offline:
+            msg += f", {offline} offline ausgelassen"
+    else:
+        msg = "Kein erreichbarer Rechner mit offenen Updates"
+        if offline:
+            msg += f" ({offline} offline)"
+    return {"ok": True, "agents": n, "offline": offline, "message": msg}
 
 @router.post("/admin/api/packages/{name}/update-all", dependencies=[Depends(_require_admin)])
 async def update_all_for_package(name: str, stage: str = "all"):

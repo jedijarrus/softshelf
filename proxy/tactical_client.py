@@ -16,6 +16,11 @@ Verwendete Endpoints:
   POST /software/<agent_id>/           → Choco-Install
   POST /software/<agent_id>/uninstall/ → Choco-Uninstall
   POST /agents/<agent_id>/cmd/         → Raw Command (für custom MSI/EXE)
+  GET  /winupdate/<agent_id>/          → Windows-Updates des Agents
+  POST /winupdate/<agent_id>/scan/     → Windows-Update-Suche anstossen
+  POST /winupdate/<agent_id>/install/  → freigegebene Windows-Updates installieren
+  (die winupdate-Endpoints brauchen im RMM die Berechtigung
+   'Manage Windows Updates' fuer den API-Key)
 """
 import asyncio
 import contextlib
@@ -166,6 +171,11 @@ def _check_pkg(name: str) -> None:
 def _check_agent(agent_id: str) -> None:
     if not _AGENT_ID_RE.fullmatch(agent_id):
         raise ValueError(f"Ungültige Agent-ID: {agent_id!r}")
+
+
+class RMMPermissionError(Exception):
+    """Das RMM lehnt den Call mit 403 ab — dem API-Key fehlt eine Berechtigung."""
+
 
 
 class TacticalClient:
@@ -484,3 +494,54 @@ class TacticalClient:
                     return r.text
                 except (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout) as e:
                     raise
+
+    # ── Windows-Updates ──────────────────────────────────────────────────────
+
+    async def get_agent_patch_flags(self) -> dict[str, dict] | None:
+        """Pro Agent die Patch-Flags aus der Agent-Liste (60 s gecachet):
+        {agent_id: {status, needs_reboot, patches_pending}}. None bei API-Fehler.
+        patches_pending = im RMM freigegebene, noch nicht installierte Updates."""
+        agents = await self._list_agents_cached()
+        if agents is None:
+            return None
+        return {
+            a["agent_id"]: {
+                "status": a.get("status") or "unknown",
+                "needs_reboot": bool(a.get("needs_reboot")),
+                "patches_pending": bool(a.get("has_patches_pending")),
+            }
+            for a in agents if a.get("agent_id")
+        }
+
+    async def get_winupdates(self, agent_id: str) -> list[dict]:
+        """Alle Windows-Updates, die das RMM fuer den Agent kennt (installierte
+        und offene). Wirft RMMPermissionError bei 403."""
+        _check_agent(agent_id)
+        base, headers = await self._connection()
+        async with self._client(headers, timeout=45) as c:
+            r = await c.get(f"{base}/winupdate/{agent_id}/")
+            if r.status_code == 403:
+                raise RMMPermissionError("Manage Windows Updates")
+            r.raise_for_status()
+            data = r.json()
+            return data if isinstance(data, list) else []
+
+    async def _winupdate_post(self, agent_id: str, what: str) -> str:
+        _check_agent(agent_id)
+        base, headers = await self._connection()
+        async with self._client(headers) as c:
+            r = await c.post(f"{base}/winupdate/{agent_id}/{what}/")
+            if r.status_code == 403:
+                raise RMMPermissionError("Manage Windows Updates")
+            r.raise_for_status()
+            return r.text
+
+    async def scan_winupdates(self, agent_id: str) -> str:
+        """Stoesst auf dem Agent eine Windows-Update-Suche an (fire-and-forget,
+        das Ergebnis landet spaeter in get_winupdates)."""
+        return await self._winupdate_post(agent_id, "scan")
+
+    async def install_winupdates(self, agent_id: str) -> str:
+        """Laesst den Agent die freigegebenen Updates installieren. Das RMM
+        gibt vorher nach seiner Patch-Policy frei. Fire-and-forget."""
+        return await self._winupdate_post(agent_id, "install")

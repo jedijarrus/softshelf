@@ -42,6 +42,7 @@
     </li>
     <li><a href="#mitteilungen">Mitteilungen</a></li>
     <li><a href="#compliance">Compliance</a></li>
+    <li><a href="#windows-updates">Windows Updates</a></li>
     <li><a href="#verteilung">Verteilung & Updates</a></li>
     <li><a href="#fehler">Fehler &amp; Acknowledgement</a></li>
     <li><a href="#aktionen">Aktionen-Log</a></li>
@@ -125,8 +126,9 @@
     <tr><td rowspan="3" class="doc-td-group">Verwaltung</td><td><b>Profile</b></td><td>Paket-Bundles für Teams/Rollen. Auto-Update optional.</td></tr>
     <tr><td><b>Workflows</b></td><td>Mehrstufige Automatisierungs-Sequenzen (install + script + reboot). Drag&amp;Drop-Editor.</td></tr>
     <tr><td><b>Rollouts</b></td><td>Phased Rollouts starten + Historie + Policy-Einstellungen.</td></tr>
-    <tr><td rowspan="2" class="doc-td-group">Flotte</td><td><b>Clients</b></td><td>Agent-Liste, pro-Agent Detail-Page mit Software-Inventur und Workflow-Runs.</td></tr>
+    <tr><td rowspan="3" class="doc-td-group">Flotte</td><td><b>Clients</b></td><td>Agent-Liste, pro-Agent Detail-Page mit Software-Inventur und Workflow-Runs.</td></tr>
     <tr><td><b>Compliance</b></td><td>Required-Pakete: wer hat's nicht?</td></tr>
+    <tr><td><b>Windows Updates</b></td><td>Offene Windows-Updates pro Rechner aus Tactical, Suche und Installation anstoßen.</td></tr>
     <tr><td rowspan="4" class="doc-td-group">Operations</td><td><b>Fehler</b></td><td>Install-Fehler flottenweit, Erneut + Best&auml;tigen.</td></tr>
     <tr><td><b>Aktionen</b></td><td>Chronologisches Log aller Install/Uninstall/Upgrade-Aktionen mit Status, Exit-Code und vollem Output.</td></tr>
     <tr><td><b>Geplant</b></td><td>Wartungsfenster (zeitgesteuerte Aktionen).</td></tr>
@@ -810,6 +812,50 @@
 <div class="doc-callout info">
   <b>Staged Required:</b> Pakete die sowohl <code>required</code> als auch <code>staged_rollout</code> sind werden vom „Alles nachinstallieren" <b>übersprungen</b> (mit <code>stage=all</code>) — diese müssen manuell über den Rollouts-Tab ausgerollt werden.
 </div>
+</section>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+
+<section id="windows-updates">
+<h1>Windows Updates</h1>
+
+<p class="doc-lead">Der Tab <b>Windows Updates</b> zeigt für jeden in {{SF_BRAND}} registrierten Rechner, welche Windows-Updates offen sind. Den Stand liefert Tactical: dort laufen Update-Suche, Freigabe nach Patch-Policy, Installations-Zeitplan und Neustart. {{SF_BRAND}} liest das ab und kann Suche und Installation sofort anstoßen.</p>
+
+<h3>Voraussetzung</h3>
+<p>Die Rolle des API-Benutzers in Tactical braucht die Berechtigung <b>Manage Windows Updates</b>. Fehlt sie, zeigt der Tab oben einen Hinweis. Sichtbar ist dann nur, ob freigegebene Updates offen sind und ob ein Neustart nötig ist; Suchen und Installieren sind gesperrt. Nach dem Setzen der Berechtigung <code>Jetzt abgleichen</code> klicken.</p>
+
+<h3>Abgleich</h3>
+<p>Stündlich holt {{SF_BRAND}} die Update-Liste jedes registrierten Rechners aus Tactical, der erste Lauf zwei Minuten nach dem Start. <code>Jetzt abgleichen</code> startet einen Lauf sofort, im Agent-Detail gleicht <code>Abgleichen</code> einen einzelnen Rechner ab. Die Liste kommt aus der Datenbank von Tactical, der Rechner muss dafür nicht online sein.</p>
+
+<h3>Ansicht „Rechner“</h3>
+<ul>
+  <li><b>Kacheln:</b> Rechner mit Updates, offene Updates, davon kritisch, Neustart nötig, fehlgeschlagen. Ein Klick setzt den passenden Filter.</li>
+  <li><b>Offen</b> heißt: nicht installiert und nicht ignoriert. Die Zahl wird nach Schweregrad aufgeteilt (kritisch, wichtig, sonstige). „offen laut RMM“ steht da, wenn Tactical freigegebene Updates meldet, der Abgleich aber noch keine Liste hat.</li>
+  <li><b>Letzte Installation</b> ist das jüngste Installationsdatum aus Tactical, in dessen Zeitzone.</li>
+  <li><b>Stand</b> zeigt den letzten Abgleich und eine zuletzt angestoßene Suche oder Installation.</li>
+  <li>Ein Klick auf die Zeile klappt die Updates auf: KB (verlinkt), Titel, Schweregrad, Status. Installierte Updates lassen sich dazuschalten.</li>
+</ul>
+
+<h3>Ansicht „Updates“</h3>
+<p>Dieselben offenen Updates nach KB gruppiert: auf wie vielen Rechnern ein Update fehlt, auf wie vielen es fehlgeschlagen ist und welche Rechner es sind.</p>
+
+<h3>Suchen und Installieren</h3>
+<ul>
+  <li><code>Suchen</code> lässt den Rechner nach neuen Updates suchen.</li>
+  <li><code>Installieren</code>: Tactical gibt die offenen Updates nach seiner Patch-Policy frei und installiert alle freigegebenen.</li>
+  <li><code>Alle installieren</code> macht das für jeden Rechner mit offenen Updates, der in Tactical online ist. Offline-Rechner werden ausgelassen, weil Tactical den Befehl nicht zwischenspeichert.</li>
+</ul>
+<p>Beides läuft auf dem Rechner im Hintergrund, Tactical meldet kein Ergebnis zurück. {{SF_BRAND}} gleicht den Rechner deshalb nach einer Suche nach 1,5 und 5 Minuten, nach einer Installation nach 5, 20 und 45 Minuten erneut ab.</p>
+
+<div class="doc-callout info">
+  <b>Kein Neustart durch {{SF_BRAND}}:</b> Ob nach der Installation neu gestartet wird, entscheidet die Patch-Policy in Tactical. Für einen Neustart mit Hinweis an den Benutzer eignet sich ein Workflow mit Reboot-Step.
+</div>
+
+<div class="doc-callout info">
+  <b>Freigeben und Ignorieren</b> gibt es bewusst nicht: Tactical setzt vor jeder Installation alle Updates, deren Schweregrad die Policy freigibt, wieder auf „freigegeben“, auch ignorierte. Ausnahmen gehören deshalb in die Patch-Policy in Tactical.
+</div>
+
+<p>Rechte: viewer sieht alles, operator und admin dürfen suchen, installieren und abgleichen.</p>
 </section>
 
 <!-- ═══════════════════════════════════════════════════════════════════ -->

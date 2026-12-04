@@ -1042,6 +1042,9 @@ body.is-viewer button[onclick^="agentSoftware"],
 body.is-viewer button[onclick^="agentWinget"],
 body.is-viewer button[onclick^="agentUpdateAll"],
 body.is-viewer button[onclick^="homeUpdate"],
+body.is-viewer button[onclick^="wuScan"],
+body.is-viewer button[onclick^="wuInstall"],
+body.is-viewer button[onclick^="wuSync"],
 body.is-viewer button[onclick*="updateSingleClient"],
 body.is-viewer button[onclick^="fleetUpdatePackage"],
 body.is-viewer button[onclick^="bulk"],
@@ -1879,6 +1882,81 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
 @media (max-width: 900px) {
   .upd-row { grid-template-columns: minmax(120px, 1fr) 44px minmax(120px, 2fr) 84px; }
   .upd-row .ring-badge, .upd-row .upd-open-cell { display: none; }
+}
+
+/* ─── WINDOWS UPDATES TAB ─────────────────────────────────────────────── */
+.wu-banner {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 11px 14px; margin-bottom: 14px;
+  border: 1px solid var(--amber-bd); background: var(--amber-bg);
+  border-radius: var(--r); font-size: 12px; color: var(--fg-2); line-height: 1.45;
+}
+.wu-banner svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--amber); margin-top: 1px; }
+.wu-banner b { color: var(--fg); font-weight: 600; }
+.wu-banner.info { border-color: var(--border); background: var(--bg-soft); }
+.wu-banner.info svg { color: var(--fg-4); }
+.wu-table { border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); overflow: hidden; }
+.wu-head, .wu-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.3fr) 52px minmax(150px, 1.5fr) 112px 128px minmax(120px, 1.1fr) 186px;
+  gap: 12px; align-items: center; padding: 9px 16px;
+}
+.wu-head {
+  background: var(--bg-soft); border-bottom: 1px solid var(--border);
+  font-size: 11px; font-weight: 600; color: var(--fg-5); text-transform: uppercase; letter-spacing: .04em;
+}
+.wu-head .wu-r { text-align: right; }
+.wu-row { border-bottom: 1px solid var(--border); font-size: 12px; cursor: pointer; transition: background .1s; }
+.wu-row:last-child { border-bottom: none; }
+.wu-row:hover, .wu-row.is-open { background: var(--bg-soft); }
+.wu-host { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 500; color: var(--fg); }
+.wu-host span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wu-num { font-family: var(--mono); font-size: 13px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg); }
+.wu-num.zero { color: var(--fg-5); font-weight: 400; }
+.wu-sev { display: flex; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.wu-pill {
+  display: inline-flex; align-items: center; font-size: 11px; line-height: 16px;
+  padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border);
+  color: var(--fg-3); background: var(--bg); white-space: nowrap;
+}
+.wu-pill.crit, .wu-pill.fail { color: var(--red); border-color: var(--red-bd); background: var(--red-bg); }
+.wu-pill.imp { color: var(--amber); border-color: var(--amber-bd); background: var(--amber-bg); }
+.wu-pill.reboot { color: var(--blue); border-color: var(--blue-bd); background: var(--blue-bg); }
+.wu-muted { color: var(--fg-5); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wu-state { min-width: 0; }
+.wu-act { color: var(--blue); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wu-act.err { color: var(--red); }
+.wu-btns { display: flex; gap: 6px; justify-content: flex-end; }
+#tab-winupdates .btn:disabled, #agent-wu .btn:disabled { opacity: .45; cursor: default; }
+.kpi-grid.wu-kpis { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.wu-detail { border-bottom: 1px solid var(--border); background: var(--bg-soft); padding: 2px 16px 12px 30px; }
+.wu-detail:last-child { border-bottom: none; }
+.wu-upd {
+  display: grid; grid-template-columns: 92px minmax(200px, 1fr) 84px 150px;
+  gap: 12px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12px;
+}
+.wu-upd:last-child { border-bottom: none; }
+.wu-kb { font-family: var(--mono); font-size: 11.5px; color: var(--fg-2); white-space: nowrap; }
+.wu-kb a { color: inherit; text-decoration: none; border-bottom: 1px dotted var(--fg-5); }
+.wu-kb a:hover { color: var(--fg); border-bottom-color: var(--fg-3); }
+.wu-title { color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.wu-sub-head { font-size: 11px; color: var(--fg-5); text-transform: uppercase; letter-spacing: .04em; font-weight: 600; margin: 10px 0 0; }
+.wu-toggle { background: none; border: 0; padding: 6px 0 0; color: var(--fg-4); cursor: pointer; font: inherit; font-size: 12px; }
+.wu-toggle:hover { color: var(--fg); }
+.wu-agent-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; color: var(--fg-3); }
+.wu-agent-head .wu-btns { margin-left: auto; }
+.wu-kb-row {
+  display: grid; grid-template-columns: 92px minmax(200px, 1.6fr) 100px 64px minmax(160px, 1.4fr);
+  gap: 12px; align-items: center; padding: 9px 16px; border-bottom: 1px solid var(--border); font-size: 12px;
+}
+.wu-kb-row:last-child { border-bottom: none; }
+.wu-kb-row.wu-head { padding: 9px 16px; }
+.wu-hosts { color: var(--fg-4); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+@media (max-width: 1100px) {
+  .wu-head, .wu-row { grid-template-columns: minmax(120px, 1fr) 46px minmax(120px, 1fr) 186px; }
+  .wu-col-hide { display: none; }
+  .wu-upd { grid-template-columns: 88px minmax(140px, 1fr) 130px; }
+  .wu-kb-row { grid-template-columns: 88px minmax(140px, 1fr) 64px; }
 }
 
 /* ─── FEHLER TAB ──────────────────────────────────────────────────────── */
@@ -5987,6 +6065,10 @@ body.help-active [data-help]:not(.tab)::after {
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
     Compliance
   </button>
+  <button class="tab" data-tab="winupdates" data-help="Windows-Updates der registrierten Rechner, Stand aus dem RMM" onclick="switchTab('winupdates',this)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+    Windows Updates
+  </button>
 
   <div class="sidebar-group-label">Operations</div>
   <button class="tab" data-tab="errors" data-help="Offene Install-/Scan-Fehler" onclick="switchTab('errors',this)">
@@ -6056,6 +6138,28 @@ body.help-active [data-help]:not(.tab)::after {
       </div>
     </div>
     <div id="main-compliance">
+      <div class="loading-block"><span class="spinner lg"></span><span class="loading-label">Lade</span></div>
+    </div>
+  </section>
+
+  <!-- WINDOWS UPDATES (Stand aus dem RMM) -->
+  <section class="tab-pane" id="tab-winupdates">
+    <div class="section-head">
+      <div>
+        <h1 class="section-title" data-help-block="Windows-Updates der in Softshelf registrierten Rechner. Den Stand holt Softshelf stündlich aus dem RMM. Freigabe, Zeitplan und Neustart steuert die Patch-Policy im RMM.">Windows Updates</h1>
+        <div class="section-sub">Windows-Updates der registrierten Rechner, Stand aus dem RMM. Freigabe, Zeitplan und Neustart steuert die Patch-Policy im RMM. <span id="wu-meta" style="color:var(--fg-5)"></span></div>
+      </div>
+      <div class="section-actions">
+        <div class="msg-switch">
+          <button class="msg-switch-btn active" id="wu-view-agents" onclick="wuSwitchView('agents')">Rechner</button>
+          <button class="msg-switch-btn" id="wu-view-updates" onclick="wuSwitchView('updates')">Updates</button>
+        </div>
+        <button class="btn btn-ghost btn-sm" onclick="loadWinupdates()">Aktualisieren</button>
+        <button class="btn btn-ghost btn-sm" id="wu-sync-btn" onclick="wuSyncAll(this)">Jetzt abgleichen</button>
+        <button class="btn btn-primary btn-sm" id="wu-install-all-btn" onclick="wuInstallAll(this)">Alle installieren</button>
+      </div>
+    </div>
+    <div id="main-winupdates">
       <div class="loading-block"><span class="spinner lg"></span><span class="loading-label">Lade</span></div>
     </div>
   </section>
@@ -8131,6 +8235,7 @@ function switchTab(name, btn) {
   if (name === 'agents')       loadAgents();
   if (name === 'errors')       loadFleetErrors();
   if (name === 'compliance')   loadCompliance();
+  if (name === 'winupdates')   loadWinupdates();
   if (name === 'scheduled')    loadScheduled();
   if (name === 'rollouts')     loadRollouts();
   if (name === 'workflows')    loadWorkflows();
@@ -9452,6 +9557,494 @@ function openAgentFromHome(agentId, hostname) {
   const btn = document.querySelector('.tab[data-tab="agents"]');
   if (btn) switchTab('agents', btn);
   setTimeout(() => openAgentDetail(agentId, hostname), 150);
+}
+
+// ── Windows Updates (Stand aus dem RMM, siehe winupdate_sync.py) ────────────
+let _wu = null;                  // GET /admin/api/winupdates
+let _wuByKb = [];                // GET /admin/api/winupdates/by-update
+let _wuView = 'agents';          // 'agents' | 'updates'
+let _wuFilter = 'all';           // all | open | critical | reboot | failed
+let _wuQuery = '';
+const _wuOpen = new Set();       // aufgeklappte agent_ids
+const _wuDetails = {};           // agent_id → GET /admin/api/winupdates/agent/{id}
+const _wuShowInstalled = new Set();
+let _wuPollTimer = null;
+
+const _WU_SEV = {
+  Critical:  ['Kritisch', 'crit'],
+  Important: ['Wichtig', 'imp'],
+  Moderate:  ['Mittel', ''],
+  Low:       ['Niedrig', ''],
+};
+const _WU_RMM_STATUS = { online: 'online', offline: 'offline', overdue: 'überfällig' };
+const _WU_ICON_WARN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+const _WU_ICON_INFO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
+
+// RMM-Zeit 'YYYY-MM-DD HH:MM' (Zeitzone des RMM, nicht UTC) → 'TT.MM.JJJJ HH:MM'
+function _wuDate(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}:\d{2}))?/.exec(s || '');
+  return m ? `${m[3]}.${m[2]}.${m[1]}${m[4] ? ' ' + m[4] : ''}` : '–';
+}
+
+function _wuHasOpen(r) { return r.open > 0 || r.patches_pending; }
+function _wuOnline(r) { return !_wu || !_wu.rmm_available || r.rmm_status === 'online'; }
+
+async function loadWinupdates() {
+  const el = document.getElementById('main-winupdates');
+  try {
+    const [ov, kb] = await Promise.all([
+      api('GET', '/admin/api/winupdates'),
+      api('GET', '/admin/api/winupdates/by-update'),
+    ]);
+    _wu = ov;
+    _wuByKb = (kb && kb.updates) || [];
+  } catch (e) {
+    if (!_wu && el) el.innerHTML = '<div class="empty-state">Konnte nicht geladen werden.</div>';
+    return;
+  }
+  await Promise.all([..._wuOpen].map(id => _wuLoadDetail(id)));
+  _paintWinupdates();
+  _wuSchedulePoll();
+}
+
+// Waehrend ein Abgleich laeuft alle 5 s, nach einer Suche/Installation in
+// den letzten 10 Minuten alle 30 s — sonst kein Polling.
+function _wuSchedulePoll() {
+  if (_wuPollTimer) { clearTimeout(_wuPollTimer); _wuPollTimer = null; }
+  if (!_wu || currentTab !== 'winupdates') return;
+  const recent = (_wu.agents || []).some(r =>
+    r.action_at && (Date.now() - _utcParse(r.action_at).getTime()) < 600000);
+  const ms = _wu.syncing ? 5000 : (recent ? 30000 : 0);
+  if (!ms) return;
+  _wuPollTimer = setTimeout(() => {
+    _wuPollTimer = null;
+    if (currentTab === 'winupdates') loadWinupdates();
+  }, ms);
+}
+
+function wuSwitchView(view) {
+  _wuView = view;
+  document.getElementById('wu-view-agents').classList.toggle('active', view === 'agents');
+  document.getElementById('wu-view-updates').classList.toggle('active', view === 'updates');
+  _paintWinupdates();
+}
+
+function wuSetFilter(mode) {
+  _wuFilter = mode;
+  if (_wuView !== 'agents') wuSwitchView('agents');
+  else _paintWinupdates();
+}
+
+function _wuOnSearch(inp) {
+  _wuQuery = (inp.value || '').toLowerCase().trim();
+  const pos = inp.selectionStart;
+  _paintWinupdates();
+  const again = document.getElementById('wu-q');
+  if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (_) {} }
+}
+
+function _wuBanners(u) {
+  const out = [];
+  if (u.permission === 'missing') {
+    out.push(`<div class="wu-banner">${_WU_ICON_WARN}<div>
+      <b>Dem RMM-API-Key fehlt die Berechtigung „Manage Windows Updates“.</b>
+      Ohne sie sieht Softshelf nur, ob freigegebene Updates offen sind und ob ein Neustart nötig ist,
+      und kann weder suchen noch installieren. Die Berechtigung in der Rolle des API-Benutzers im RMM setzen,
+      danach „Jetzt abgleichen“.</div></div>`);
+  } else if (u.permission === 'unknown') {
+    out.push(`<div class="wu-banner info">${_WU_ICON_INFO}<div>${u.syncing
+      ? 'Erster Abgleich mit dem RMM läuft …'
+      : 'Noch kein Abgleich gelaufen. „Jetzt abgleichen“ holt den Stand aus dem RMM.'}</div></div>`);
+  }
+  if (!u.rmm_available) {
+    out.push(`<div class="wu-banner">${_WU_ICON_WARN}<div>
+      RMM nicht erreichbar: Online-Status und „Neustart nötig“ fehlen gerade, Suchen und Installieren gehen nicht.</div></div>`);
+  }
+  return out.join('');
+}
+
+function _wuKpis(u) {
+  const t = u.totals || {};
+  const rows = u.agents || [];
+  const noData = u.permission !== 'ok';
+  const withOpen = rows.filter(_wuHasOpen).length;
+  const card = (mode, label, value, hint, cls) => `
+    <div class="kpi-card ${cls || ''}" role="button" tabindex="0" onclick="wuSetFilter(${jsStr(mode)})"
+         onkeydown="if(event.key==='Enter')wuSetFilter(${jsStr(mode)})">
+      <div class="kpi-label">${label}</div>
+      <div class="kpi-value">${value}</div>
+      <div class="kpi-hint">${hint}</div>
+    </div>`;
+  const dash = '–';
+  return `<div class="kpi-grid wu-kpis">
+    ${card('open', 'Rechner mit Updates', withOpen, `von ${t.agents || 0} registrierten`, '')}
+    ${card('open', 'Offene Updates', noData && !t.updates_open ? dash : (t.updates_open || 0), 'nicht installiert, nicht ignoriert', '')}
+    ${card('critical', 'Kritisch', noData && !t.critical ? dash : (t.critical || 0), 'Schweregrad „Critical“', t.critical ? 'error' : '')}
+    ${card('reboot', 'Neustart nötig', u.rmm_available ? (t.needs_reboot || 0) : dash, 'laut RMM', t.needs_reboot ? 'warn' : '')}
+    ${card('failed', 'Fehlgeschlagen', noData && !t.failed ? dash : (t.failed || 0), 'letzte Installation gescheitert', t.failed ? 'error' : '')}
+  </div>`;
+}
+
+function _wuRowMatches(r) {
+  if (_wuQuery && !(r.hostname || '').toLowerCase().includes(_wuQuery)) return false;
+  switch (_wuFilter) {
+    case 'open':     return _wuHasOpen(r);
+    case 'critical': return r.critical > 0;
+    case 'reboot':   return r.needs_reboot;
+    case 'failed':   return r.failed > 0;
+    default:         return true;
+  }
+}
+
+function _wuSevPills(r) {
+  const p = [];
+  if (r.critical) p.push(`<span class="wu-pill crit">${r.critical} kritisch</span>`);
+  if (r.important) p.push(`<span class="wu-pill imp">${r.important} wichtig</span>`);
+  const other = r.open - r.critical - r.important;
+  if (other > 0) p.push(`<span class="wu-pill">${other} sonstige</span>`);
+  if (r.failed) p.push(`<span class="wu-pill fail">${r.failed} fehlgeschlagen</span>`);
+  if (!r.open && r.patches_pending) p.push('<span class="wu-pill imp" title="Laut RMM sind freigegebene Updates offen">offen laut RMM</span>');
+  if (r.ignored) p.push(`<span class="wu-muted">${r.ignored} ignoriert</span>`);
+  return p.join('') || '<span class="wu-muted">–</span>';
+}
+
+function _wuState(r) {
+  let act = '';
+  if (r.action_at) {
+    const what = r.action === 'install' ? 'Installation' : 'Suche';
+    act = `<div class="wu-act" title="${esc(fmtDt(r.action_at))}${r.action_by ? ' · ' + esc(r.action_by) : ''}">${what} gestartet ${esc(relTime(r.action_at))}</div>`;
+  }
+  let sync;
+  if (!r.synced_at) sync = 'noch nicht abgeglichen';
+  else if (r.sync_status === 'ok') sync = `abgeglichen ${relTime(r.synced_at)}`;
+  else if (r.sync_status === 'forbidden') sync = 'Berechtigung fehlt';
+  else if (r.sync_status === 'not_found') sync = 'im RMM nicht gefunden';
+  else sync = `Abgleich fehlgeschlagen ${relTime(r.synced_at)}`;
+  const syncCls = (r.sync_status === 'error' || r.sync_status === 'not_found') ? 'wu-act err' : 'wu-muted';
+  return `${act}<div class="${syncCls}" title="${esc(r.sync_error || '')}">${esc(sync)}</div>`;
+}
+
+function _wuButtons(r) {
+  const noPerm = !!_wu && _wu.permission === 'missing';
+  const online = _wuOnline(r) && !noPerm;
+  const offTitle = noPerm ? ' title="Dem RMM-API-Key fehlt die Berechtigung"'
+    : (online ? '' : ' title="Rechner ist im RMM nicht online"');
+  const canInstall = online && _wuHasOpen(r);
+  return `<div class="wu-btns">
+    <button class="btn btn-ghost btn-sm" ${online ? '' : 'disabled'}${offTitle}
+      onclick="wuScanAgent(event, ${jsStr(r.agent_id)}, this)">Suchen</button>
+    <button class="btn btn-ghost btn-sm" ${canInstall ? '' : 'disabled'}${offTitle}
+      onclick="wuInstallAgent(event, ${jsStr(r.agent_id)}, this)">Installieren</button>
+  </div>`;
+}
+
+function _wuUpdRow(x) {
+  const sev = _WU_SEV[x.severity];
+  const sevHtml = sev
+    ? (sev[1] ? `<span class="wu-pill ${sev[1]}">${sev[0]}</span>` : `<span class="wu-muted">${sev[0]}</span>`)
+    : '<span class="wu-muted">Sonstige</span>';
+  let st;
+  if (x.installed) st = `<span class="wu-muted">installiert ${esc(_wuDate(x.date_installed))}</span>`;
+  else if (x.action === 'ignore') st = '<span class="wu-muted">ignoriert</span>';
+  else if (x.result === 'failed') st = '<span class="wu-pill fail">fehlgeschlagen</span>';
+  else if (x.downloaded) st = '<span class="wu-muted">heruntergeladen</span>';
+  else if (x.action === 'approve') st = '<span class="wu-muted">freigegeben</span>';
+  else st = '<span class="wu-muted">nicht freigegeben</span>';
+  const kb = x.kb || '–';
+  const kbHtml = x.info_url
+    ? `<a href="${esc(x.info_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${esc(kb)}</a>`
+    : esc(kb);
+  const tip = [x.title, x.categories].filter(Boolean).join('\n');
+  return `<div class="wu-upd">
+    <span class="wu-kb">${kbHtml}</span>
+    <span class="wu-title" title="${esc(tip)}">${esc(x.title || '')}</span>
+    <span class="wu-col-hide">${sevHtml}</span>
+    <span>${st}</span>
+  </div>`;
+}
+
+function _wuRenderUpdates(d, agentId) {
+  if (!d) return '<div class="empty-mini">Lade…</div>';
+  if (d._error) return '<div class="empty-mini">Konnte nicht geladen werden.</div>';
+  const ups = d.updates || [];
+  const meta = d.meta || {};
+  const open = ups.filter(x => !x.installed && x.action !== 'ignore');
+  const ignored = ups.filter(x => !x.installed && x.action === 'ignore');
+  const installed = ups.filter(x => x.installed);
+  let html = '';
+  if (open.length) {
+    html += open.map(_wuUpdRow).join('');
+  } else if (meta.status === 'forbidden') {
+    html += '<div class="empty-mini">Keine Daten: dem RMM-API-Key fehlt die Berechtigung.</div>';
+  } else if (!meta.synced_at) {
+    html += '<div class="empty-mini">Noch nicht abgeglichen.</div>';
+  } else {
+    html += '<div class="empty-mini">Keine offenen Updates.</div>';
+  }
+  if (ignored.length) {
+    html += `<div class="wu-sub-head">Ignoriert (${ignored.length})</div>` + ignored.map(_wuUpdRow).join('');
+  }
+  if (installed.length) {
+    const show = _wuShowInstalled.has(agentId);
+    html += `<button class="wu-toggle" onclick="event.stopPropagation(); _wuToggleInstalled(${jsStr(agentId)})">${show
+      ? 'Installierte ausblenden'
+      : `${installed.length} installierte anzeigen`}</button>`;
+    if (show) html += '<div class="wu-sub-head">Installiert</div>' + installed.map(_wuUpdRow).join('');
+  }
+  return html;
+}
+
+function _wuToggleInstalled(agentId) {
+  if (_wuShowInstalled.has(agentId)) _wuShowInstalled.delete(agentId);
+  else _wuShowInstalled.add(agentId);
+  if (currentTab === 'winupdates') _paintWinupdates();
+  if (_currentAgent && _currentAgent.agent_id === agentId) _paintAgentWinupdates(agentId);
+}
+
+function _wuRenderAgents(u) {
+  const rows = (u.agents || []).slice().sort((a, b) =>
+    (_wuHasOpen(b) - _wuHasOpen(a)) || (b.critical - a.critical) || (b.open - a.open)
+    || (b.failed - a.failed) || (a.hostname || '').localeCompare(b.hostname || '', 'de'));
+  const cnt = {
+    all: rows.length,
+    open: rows.filter(_wuHasOpen).length,
+    critical: rows.filter(r => r.critical > 0).length,
+    reboot: rows.filter(r => r.needs_reboot).length,
+    failed: rows.filter(r => r.failed > 0).length,
+  };
+  const chip = (mode, label) =>
+    `<button class="sw-chip${_wuFilter === mode ? ' active' : ''}" type="button" onclick="wuSetFilter(${jsStr(mode)})">${label} <span class="sw-chip-count">${cnt[mode]}</span></button>`;
+  const bar = `<div class="sw-filter-bar">
+    <div class="input-search sw-filter-search">
+      <input class="input" type="search" id="wu-q" placeholder="Rechner filtern…" value="${esc(_wuQuery)}" oninput="_wuOnSearch(this)">
+    </div>
+    <div class="sw-filter-chips">
+      ${chip('all', 'Alle')}${chip('open', 'Offen')}${chip('critical', 'Kritisch')}${chip('reboot', 'Neustart')}${chip('failed', 'Fehlgeschlagen')}
+    </div>
+  </div>`;
+  const shown = rows.filter(_wuRowMatches);
+  if (!shown.length) {
+    return bar + `<div class="wu-table"><div class="empty-mini">${rows.length ? 'Keine Rechner für diesen Filter.' : 'Keine registrierten Rechner.'}</div></div>`;
+  }
+  const body = shown.map(r => {
+    const isOpen = _wuOpen.has(r.agent_id);
+    const rs = r.rmm_status;
+    const dot = rs === 'online' ? 'status-online' : 'status-offline';
+    const rsLabel = rs ? ('Im RMM ' + (_WU_RMM_STATUS[rs] || rs)) : (u.rmm_available ? 'Im RMM nicht gefunden' : 'RMM-Status unbekannt');
+    const row = `<div class="wu-row${isOpen ? ' is-open' : ''}" onclick="wuToggle(${jsStr(r.agent_id)})">
+      <div class="wu-host" title="${esc(rsLabel)}"><span class="upd-dot ${dot}"></span><span>${esc(r.hostname)}</span></div>
+      <div class="wu-num${r.open ? '' : ' zero'}">${r.open}</div>
+      <div class="wu-sev">${_wuSevPills(r)}</div>
+      <div class="wu-col-hide">${r.needs_reboot ? '<span class="wu-pill reboot">Neustart nötig</span>' : ''}</div>
+      <div class="wu-col-hide wu-muted">${esc(_wuDate(r.last_installed))}</div>
+      <div class="wu-col-hide wu-state">${_wuState(r)}</div>
+      ${_wuButtons(r)}
+    </div>`;
+    return isOpen
+      ? row + `<div class="wu-detail">${_wuRenderUpdates(_wuDetails[r.agent_id], r.agent_id)}</div>`
+      : row;
+  }).join('');
+  return bar + `<div class="wu-table">
+    <div class="wu-head">
+      <div>Rechner</div><div class="wu-r">Offen</div><div>Schweregrad</div>
+      <div class="wu-col-hide">Neustart</div><div class="wu-col-hide">Letzte Installation</div>
+      <div class="wu-col-hide">Stand</div><div></div>
+    </div>
+    ${body}
+  </div>`;
+}
+
+function _wuRenderByKb() {
+  const q = _wuQuery;
+  const bar = `<div class="sw-filter-bar">
+    <div class="input-search sw-filter-search">
+      <input class="input" type="search" id="wu-q" placeholder="KB, Titel oder Rechner filtern…" value="${esc(_wuQuery)}" oninput="_wuOnSearch(this)">
+    </div>
+  </div>`;
+  const rows = _wuByKb.filter(x => !q
+    || (x.kb || '').toLowerCase().includes(q)
+    || (x.title || '').toLowerCase().includes(q)
+    || (x.hosts || []).some(h => h.toLowerCase().includes(q)));
+  if (!rows.length) {
+    return bar + `<div class="wu-table"><div class="empty-mini">${_wuByKb.length ? 'Nichts gefunden.' : 'Keine offenen Updates.'}</div></div>`;
+  }
+  const body = rows.map(x => {
+    const sev = _WU_SEV[x.severity];
+    const sevHtml = sev
+      ? (sev[1] ? `<span class="wu-pill ${sev[1]}">${sev[0]}</span>` : `<span class="wu-muted">${sev[0]}</span>`)
+      : '<span class="wu-muted">Sonstige</span>';
+    const hosts = (x.hosts || []).join(', ');
+    return `<div class="wu-kb-row">
+      <span class="wu-kb">${esc(x.kb || '–')}</span>
+      <span class="wu-title" title="${esc(x.title || '')}">${esc(x.title || '')}</span>
+      <span class="wu-col-hide">${sevHtml}</span>
+      <span class="wu-num">${x.agents}</span>
+      <span class="wu-hosts wu-col-hide" title="${esc(hosts)}">${x.failed ? `<span class="wu-pill fail" style="margin-right:6px">${x.failed} fehlgeschlagen</span>` : ''}${esc(hosts)}</span>
+    </div>`;
+  }).join('');
+  return bar + `<div class="wu-table">
+    <div class="wu-kb-row wu-head">
+      <div>KB</div><div>Titel</div><div class="wu-col-hide">Schweregrad</div><div class="wu-r">Rechner</div><div class="wu-col-hide">Fehlt auf</div>
+    </div>
+    ${body}
+  </div>`;
+}
+
+function _paintWinupdates() {
+  const el = document.getElementById('main-winupdates');
+  if (!el || !_wu) return;
+  const u = _wu;
+  const meta = document.getElementById('wu-meta');
+  if (meta) {
+    meta.textContent = u.syncing
+      ? 'Abgleich läuft …'
+      : (u.last_sync_at ? `Stand ${relTime(u.last_sync_at)}` : '');
+  }
+  const sync = document.getElementById('wu-sync-btn');
+  if (sync) sync.disabled = !!u.syncing;
+  const all = document.getElementById('wu-install-all-btn');
+  if (all) all.disabled = u.permission === 'missing' || !(u.agents || []).some(r => _wuHasOpen(r) && _wuOnline(r));
+  el.innerHTML = _wuBanners(u) + _wuKpis(u)
+    + (_wuView === 'updates' ? _wuRenderByKb() : _wuRenderAgents(u));
+}
+
+async function _wuLoadDetail(agentId) {
+  try {
+    _wuDetails[agentId] = await api('GET', `/admin/api/winupdates/agent/${encodeURIComponent(agentId)}`);
+  } catch (e) {
+    _wuDetails[agentId] = { _error: true };
+  }
+}
+
+async function wuToggle(agentId) {
+  if (_wuOpen.has(agentId)) {
+    _wuOpen.delete(agentId);
+    _paintWinupdates();
+    return;
+  }
+  _wuOpen.add(agentId);
+  delete _wuDetails[agentId];
+  _paintWinupdates();
+  await _wuLoadDetail(agentId);
+  if (_wuOpen.has(agentId)) _paintWinupdates();
+}
+
+function _wuAfterAction(agentId) {
+  if (currentTab === 'winupdates') loadWinupdates();
+  if (_currentAgent && _currentAgent.agent_id === agentId) loadAgentWinupdates(agentId);
+}
+
+async function _wuPost(btn, path, after) {
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '…';
+  try {
+    const r = await api('POST', path);
+    if (r && r.message) toast(r.message);
+    if (after) after();
+  } catch (e) {
+    // api() zeigt den Fehler als Toast
+  } finally {
+    btn.innerHTML = orig;
+    btn.disabled = false;
+  }
+}
+
+function wuScanAgent(ev, agentId, btn) {
+  if (ev) ev.stopPropagation();
+  _wuPost(btn, `/admin/api/winupdates/agent/${encodeURIComponent(agentId)}/scan`, () => _wuAfterAction(agentId));
+}
+
+function wuInstallAgent(ev, agentId, btn) {
+  if (ev) ev.stopPropagation();
+  _wuPost(btn, `/admin/api/winupdates/agent/${encodeURIComponent(agentId)}/install`, () => _wuAfterAction(agentId));
+}
+
+function wuSyncAgent(ev, agentId, btn) {
+  if (ev) ev.stopPropagation();
+  _wuPost(btn, `/admin/api/winupdates/agent/${encodeURIComponent(agentId)}/sync`, () => {
+    toast('Abgeglichen');
+    _wuAfterAction(agentId);
+  });
+}
+
+function wuSyncAll(btn) {
+  _wuPost(btn, '/admin/api/winupdates/sync', () => {
+    if (_wu) _wu.syncing = true;
+    _paintWinupdates();
+    _wuSchedulePoll();
+  });
+}
+
+function wuInstallAll(btn) {
+  const rows = (_wu && _wu.agents) || [];
+  const targets = rows.filter(r => _wuHasOpen(r) && _wuOnline(r));
+  const offline = rows.filter(r => _wuHasOpen(r) && !_wuOnline(r)).length;
+  if (!targets.length) {
+    toast('Kein erreichbarer Rechner mit offenen Updates.');
+    return;
+  }
+  const n = targets.length;
+  let text = `Auf ${n} Rechner${n === 1 ? '' : 'n'} installiert das RMM jetzt die freigegebenen Windows-Updates. `
+    + 'Freigabe und Neustart richten sich nach der Patch-Policy im RMM.';
+  if (offline) text += ` ${offline} Rechner ${offline === 1 ? 'ist' : 'sind'} offline und ${offline === 1 ? 'wird' : 'werden'} ausgelassen.`;
+  showConfirm('Windows-Updates installieren', text, () => {
+    _wuPost(btn, '/admin/api/winupdates/install-all', () => setTimeout(loadWinupdates, 3000));
+  }, 'Alle installieren', 'btn-primary');
+}
+
+// Abschnitt "Windows Updates" im Agent-Detail
+async function loadAgentWinupdates(agentId) {
+  const el = document.getElementById('agent-wu');
+  if (!el) return;
+  try {
+    _wuDetails[agentId] = await api('GET', `/admin/api/winupdates/agent/${encodeURIComponent(agentId)}`);
+  } catch (e) {
+    if (_currentAgent && _currentAgent.agent_id === agentId) {
+      el.innerHTML = '<div class="empty-mini">Konnte nicht geladen werden.</div>';
+    }
+    return;
+  }
+  if (_currentAgent && _currentAgent.agent_id === agentId) _paintAgentWinupdates(agentId);
+}
+
+function _paintAgentWinupdates(agentId) {
+  const el = document.getElementById('agent-wu');
+  const d = _wuDetails[agentId];
+  if (!el || !d || d._error) return;
+  const ups = d.updates || [];
+  const open = ups.filter(x => !x.installed && x.action !== 'ignore');
+  const r = {
+    agent_id: agentId,
+    open: open.length,
+    critical: open.filter(x => x.severity === 'Critical').length,
+    important: open.filter(x => x.severity === 'Important').length,
+    failed: open.filter(x => x.result === 'failed').length,
+    ignored: ups.filter(x => !x.installed && x.action === 'ignore').length,
+    patches_pending: false,
+    rmm_status: d.rmm_status,
+    action: (d.meta || {}).action,
+    action_at: (d.meta || {}).action_at,
+    action_by: (d.meta || {}).action_by,
+    synced_at: (d.meta || {}).synced_at,
+    sync_status: (d.meta || {}).status,
+    sync_error: (d.meta || {}).error,
+  };
+  // _wuOnline() braucht _wu.rmm_available — im Agent-Detail direkt am Status ablesen
+  const online = d.rmm_status === 'online' && (d.meta || {}).status !== 'forbidden';
+  const btns = `<div class="wu-btns">
+    <button class="btn btn-ghost btn-sm" onclick="wuSyncAgent(event, ${jsStr(agentId)}, this)">Abgleichen</button>
+    <button class="btn btn-ghost btn-sm" ${online ? '' : 'disabled'}
+      onclick="wuScanAgent(event, ${jsStr(agentId)}, this)">Suchen</button>
+    <button class="btn ${online && open.length ? 'btn-primary' : 'btn-ghost'} btn-sm" ${online && open.length ? '' : 'disabled'}
+      onclick="wuInstallAgent(event, ${jsStr(agentId)}, this)">Installieren</button>
+  </div>`;
+  el.innerHTML = `<div class="wu-agent-head">
+      <div class="wu-sev">${open.length ? _wuSevPills(r) : ''}${d.needs_reboot ? '<span class="wu-pill reboot">Neustart nötig</span>' : ''}</div>
+      <div class="wu-state">${_wuState(r)}</div>
+      ${btns}
+    </div>
+    ${_wuRenderUpdates(d, agentId)}`;
 }
 
 // ── Flotten-Fehler Tab (action_log basiert, Ack/Delete + Bulk) ──────────────
@@ -13215,6 +13808,8 @@ function renderAgentDetail(softwareData, log) {
     <div>${logBlock}</div>
     <div class="section-divider" style="margin-top:24px"><span class="label">Warteschlange</span></div>
     <div id="agent-queue" style="margin-bottom:16px"><div class="empty-mini">Lade…</div></div>
+    <div class="section-divider" style="margin-top:24px"><span class="label">Windows Updates</span></div>
+    <div id="agent-wu" style="margin-bottom:16px"><div class="empty-mini">Lade…</div></div>
     <div class="section-divider" style="margin-top:24px"><span class="label">Workflows</span></div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">
       <select class="input" id="agent-wf-select" style="flex:1;font-size:13px">
@@ -13230,6 +13825,7 @@ function renderAgentDetail(softwareData, log) {
   loadAgentWorkflows(_currentAgent.agent_id);
   _agentQueueSig = null;
   loadAgentQueue(_currentAgent.agent_id);
+  loadAgentWinupdates(_currentAgent.agent_id);
 }
 
 function _onSoftwareFilterInput() {
@@ -16618,7 +17214,7 @@ function _alTriggerCompact(trig, workflowRunId) {
 // oder home ist, Home-Daten laden und nichts zu switchen.
 (async function _restoreTabFromHash() {
   await _whoamiReady;
-  const validTabs = ['home', 'packages', 'distribution', 'profiles', 'rollouts', 'workflows', 'messages', 'agents', 'errors', 'compliance', 'scheduled', 'audit', 'actions', 'users', 'settings', 'help'];
+  const validTabs = ['home', 'packages', 'distribution', 'profiles', 'rollouts', 'workflows', 'messages', 'agents', 'errors', 'compliance', 'winupdates', 'scheduled', 'audit', 'actions', 'users', 'settings', 'help'];
   const raw = (location.hash || '').replace(/^#/, '');
   if (_isMessagesRole()) {
     switchTab(raw === 'help' ? 'help' : 'messages');
@@ -16646,7 +17242,7 @@ function _alTriggerCompact(trig, workflowRunId) {
 
 // Back/Forward-Navigation: auch auf den richtigen Tab reagieren.
 window.addEventListener('hashchange', () => {
-  const validTabs = ['home', 'packages', 'distribution', 'profiles', 'rollouts', 'workflows', 'messages', 'agents', 'errors', 'compliance', 'scheduled', 'audit', 'actions', 'users', 'settings', 'help'];
+  const validTabs = ['home', 'packages', 'distribution', 'profiles', 'rollouts', 'workflows', 'messages', 'agents', 'errors', 'compliance', 'winupdates', 'scheduled', 'audit', 'actions', 'users', 'settings', 'help'];
   const raw = (location.hash || '').replace(/^#/, '') || 'packages';
   if (_isMessagesRole() && !['messages', 'help'].includes(raw)) {
     if (currentTab !== 'messages') switchTab('messages');

@@ -250,6 +250,36 @@ async def init_db():
                 consecutive_failures INTEGER NOT NULL DEFAULT 0
             );
 
+            -- Windows-Updates aus dem RMM, pro Agent (winupdate_sync.py).
+            -- update_id = ID des Updates im RMM.
+            CREATE TABLE IF NOT EXISTS agent_winupdates (
+                agent_id       TEXT NOT NULL,
+                update_id      INTEGER NOT NULL,
+                kb             TEXT,
+                title          TEXT,
+                severity       TEXT,
+                categories     TEXT,
+                installed      INTEGER NOT NULL DEFAULT 0,
+                downloaded     INTEGER NOT NULL DEFAULT 0,
+                action         TEXT,
+                result         TEXT,
+                date_installed TEXT,
+                info_url       TEXT,
+                PRIMARY KEY (agent_id, update_id)
+            );
+
+            -- Stand des Abgleichs + letzte ausgeloeste Aktion pro Agent.
+            -- status: ok | forbidden | not_found | error
+            CREATE TABLE IF NOT EXISTS agent_winupdate_meta (
+                agent_id   TEXT PRIMARY KEY,
+                synced_at  TEXT,
+                status     TEXT,
+                error      TEXT,
+                action     TEXT,
+                action_at  TEXT,
+                action_by  TEXT
+            );
+
             CREATE TABLE IF NOT EXISTS discovery_enrichment (
                 display_name  TEXT PRIMARY KEY,
                 winget_id     TEXT,
@@ -299,6 +329,7 @@ async def init_db():
             CREATE INDEX IF NOT EXISTS idx_agent_winget_avail ON agent_winget_state(available_version) WHERE available_version IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_agent_choco_name   ON agent_choco_state(choco_name);
             CREATE INDEX IF NOT EXISTS idx_agent_choco_avail  ON agent_choco_state(available_version) WHERE available_version IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_agent_winupdates_kb ON agent_winupdates(kb);
             -- NOCASE-Varianten: die Lookup-Queries vergleichen mit
             -- "= ? COLLATE NOCASE" (case-insensitive choco/winget-Namen,
             -- v2.6.x) — die BINARY-Indizes oben greifen dafuer NICHT,
@@ -2198,6 +2229,8 @@ async def delete_agent(agent_id: str):
         await db.execute("DELETE FROM winget_not_applicable WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_choco_state WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_scan_meta WHERE agent_id = ?", (agent_id,))
+        await db.execute("DELETE FROM agent_winupdates WHERE agent_id = ?", (agent_id,))
+        await db.execute("DELETE FROM agent_winupdate_meta WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_profiles WHERE agent_id = ?", (agent_id,))
         await db.execute("DELETE FROM agent_workflows WHERE agent_id = ?", (agent_id,))
         await db.execute("UPDATE action_log SET workflow_run_id = NULL WHERE agent_id = ?", (agent_id,))
@@ -4052,6 +4085,170 @@ async def get_open_action_counts() -> dict[str, int]:
         ) as cur:
             return {r[0]: r[1] for r in await cur.fetchall()}
 
+
+
+# ── Windows-Updates (aus dem RMM, siehe winupdate_sync.py) ───────────────────
+
+# Offen = nicht installiert und nicht ignoriert.
+_WU_OPEN = "w.installed = 0 AND COALESCE(w.action, '') <> 'ignore'"
+_WU_SEV_RANK = (
+    "CASE w.severity WHEN 'Critical' THEN 0 WHEN 'Important' THEN 1 "
+    "WHEN 'Moderate' THEN 2 WHEN 'Low' THEN 3 ELSE 4 END"
+)
+
+
+async def replace_agent_winupdates(agent_id: str, rows: list[dict]):
+    """Ersetzt den Update-Stand eines Agents atomar und setzt den Abgleich
+    auf ok. `rows`: dicts mit update_id, kb, title, severity, categories,
+    installed, downloaded, action, result, date_installed, info_url."""
+    async with _db() as db:
+        await db.execute("DELETE FROM agent_winupdates WHERE agent_id = ?", (agent_id,))
+        if rows:
+            await db.executemany(
+                "INSERT OR REPLACE INTO agent_winupdates "
+                "(agent_id, update_id, kb, title, severity, categories, installed, "
+                " downloaded, action, result, date_installed, info_url) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        agent_id, r["update_id"], r.get("kb"), r.get("title"),
+                        r.get("severity"), r.get("categories"),
+                        1 if r.get("installed") else 0,
+                        1 if r.get("downloaded") else 0,
+                        r.get("action"), r.get("result"),
+                        r.get("date_installed"), r.get("info_url"),
+                    )
+                    for r in rows
+                ],
+            )
+        await db.execute(
+            "INSERT INTO agent_winupdate_meta (agent_id, synced_at, status, error) "
+            "VALUES (?, datetime('now'), 'ok', NULL) "
+            "ON CONFLICT(agent_id) DO UPDATE SET "
+            "synced_at = excluded.synced_at, status = 'ok', error = NULL",
+            (agent_id,),
+        )
+        await db.commit()
+
+
+async def set_winupdate_sync_status(agent_id: str, status: str, error: str | None = None):
+    """Abgleich fehlgeschlagen (forbidden/not_found/error). Der bisherige
+    Update-Stand bleibt stehen."""
+    async with _db() as db:
+        await db.execute(
+            "INSERT INTO agent_winupdate_meta (agent_id, synced_at, status, error) "
+            "VALUES (?, datetime('now'), ?, ?) "
+            "ON CONFLICT(agent_id) DO UPDATE SET "
+            "synced_at = excluded.synced_at, status = excluded.status, error = excluded.error",
+            (agent_id, status, (error or "")[:300] or None),
+        )
+        await db.commit()
+
+
+async def record_winupdate_action(agent_id: str, action: str, user: str | None):
+    """Merkt die zuletzt ausgeloeste Aktion (scan/install) fuer die Anzeige."""
+    async with _db() as db:
+        await db.execute(
+            "INSERT INTO agent_winupdate_meta (agent_id, action, action_at, action_by) "
+            "VALUES (?, ?, datetime('now'), ?) "
+            "ON CONFLICT(agent_id) DO UPDATE SET "
+            "action = excluded.action, action_at = excluded.action_at, "
+            "action_by = excluded.action_by",
+            (agent_id, action, user),
+        )
+        await db.commit()
+
+
+async def get_winupdates_overview() -> list[dict]:
+    """Pro registriertem, nicht gebanntem Agent: offene Updates nach
+    Schweregrad, fehlgeschlagene, ignorierte, letzte Installation und
+    Stand des Abgleichs."""
+    async with _db() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT a.agent_id, a.hostname, a.last_seen, a.ring, "
+            "m.synced_at, m.status AS sync_status, m.error AS sync_error, "
+            "m.action, m.action_at, m.action_by, "
+            f"COALESCE(SUM(CASE WHEN {_WU_OPEN} THEN 1 ELSE 0 END), 0) AS open, "
+            f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.severity = 'Critical' THEN 1 ELSE 0 END), 0) AS critical, "
+            f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.severity = 'Important' THEN 1 ELSE 0 END), 0) AS important, "
+            f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.result = 'failed' THEN 1 ELSE 0 END), 0) AS failed, "
+            "COALESCE(SUM(CASE WHEN w.installed = 0 AND w.action = 'ignore' THEN 1 ELSE 0 END), 0) AS ignored, "
+            "MAX(CASE WHEN w.installed = 1 THEN w.date_installed END) AS last_installed "
+            "FROM agents a "
+            "LEFT JOIN agent_winupdate_meta m ON m.agent_id = a.agent_id "
+            "LEFT JOIN agent_winupdates w ON w.agent_id = a.agent_id "
+            "WHERE a.agent_id NOT IN (SELECT agent_id FROM agent_blocklist) "
+            "GROUP BY a.agent_id "
+            "ORDER BY a.hostname COLLATE NOCASE"
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_agent_winupdates(agent_id: str) -> list[dict]:
+    """Alle Updates eines Agents: offene zuerst (nach Schweregrad), dann
+    ignorierte, dann installierte (neueste zuerst)."""
+    async with _db() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT w.update_id, w.kb, w.title, w.severity, w.categories, "
+            "w.installed, w.downloaded, w.action, w.result, w.date_installed, w.info_url "
+            "FROM agent_winupdates w WHERE w.agent_id = ? "
+            "ORDER BY w.installed, (COALESCE(w.action, '') = 'ignore'), "
+            f"{_WU_SEV_RANK}, w.date_installed DESC, w.kb",
+            (agent_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_winupdate_meta(agent_id: str) -> dict | None:
+    async with _db() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM agent_winupdate_meta WHERE agent_id = ?", (agent_id,)
+        ) as cur:
+            r = await cur.fetchone()
+            return dict(r) if r else None
+
+
+async def get_winupdates_by_kb() -> list[dict]:
+    """Offene Updates ueber die Flotte, gruppiert nach KB (ohne KB: Titel):
+    auf wie vielen Rechnern offen, davon fehlgeschlagen, welche Rechner."""
+    async with _db() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT COALESCE(NULLIF(w.kb, ''), w.title) AS ukey, "
+            f"MAX(w.kb) AS kb, MAX(w.title) AS title, MIN({_WU_SEV_RANK}) AS sev_rank, "
+            "COUNT(DISTINCT w.agent_id) AS agents, "
+            "COUNT(DISTINCT CASE WHEN w.result = 'failed' THEN w.agent_id END) AS failed, "
+            "GROUP_CONCAT(DISTINCT a.hostname) AS hosts "
+            "FROM agent_winupdates w "
+            "JOIN agents a ON a.agent_id = w.agent_id "
+            f"WHERE {_WU_OPEN} "
+            "AND w.agent_id NOT IN (SELECT agent_id FROM agent_blocklist) "
+            "GROUP BY ukey "
+            "ORDER BY agents DESC, sev_rank, ukey"
+        ) as cur:
+            out = []
+            for r in await cur.fetchall():
+                d = dict(r)
+                d["severity"] = ["Critical", "Important", "Moderate", "Low", None][d.pop("sev_rank")]
+                d["hosts"] = sorted(d["hosts"].split(","), key=str.lower) if d["hosts"] else []
+                out.append(d)
+            return out
+
+
+async def get_winupdate_last_sync() -> dict | None:
+    """Der zuletzt abgeglichene Agent — Grundlage fuer 'Berechtigung fehlt'
+    und 'Stand von' im Tab."""
+    async with _db() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT agent_id, synced_at, status, error FROM agent_winupdate_meta "
+            "WHERE synced_at IS NOT NULL ORDER BY synced_at DESC LIMIT 1"
+        ) as cur:
+            r = await cur.fetchone()
+            return dict(r) if r else None
 
 async def get_inventory_scan_agents() -> list[dict]:
     """

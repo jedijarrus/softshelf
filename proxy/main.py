@@ -26,6 +26,7 @@ import admin_auth
 import database
 import file_uploads
 import inventory_scan
+import winupdate_sync
 import winget_catalog
 import winget_enrichment
 from auth import verify_download_token
@@ -113,6 +114,14 @@ async def _inventory_scan_job():
     except Exception as e:
         logger.exception("inventory scan job crashed: %s", e)
 
+
+
+async def _winupdate_sync_job():
+    """Windows-Update-Stand aller registrierten Agents aus dem RMM holen."""
+    try:
+        await winupdate_sync.run_sync()
+    except Exception as e:
+        logger.exception("winupdate sync job crashed: %s", e)
 
 async def _winget_enrichment_job():
     try:
@@ -633,6 +642,18 @@ async def lifespan(app: FastAPI):
         max_instances=1,
         coalesce=True,
         misfire_grace_time=900,
+    )
+    # Stuendlich: Windows-Update-Stand aus dem RMM (Tab "Windows Updates").
+    # Erster Lauf kurz nach dem Start, damit der Tab nach einem Deploy nicht
+    # eine Stunde leer bleibt.
+    scheduler.add_job(
+        _winupdate_sync_job,
+        IntervalTrigger(minutes=60),
+        id="winupdate_sync",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=1800,
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
     )
     # Alle 15 Min: pruefe Rollouts, auto-advance wenn enabled + Bedingungen passen
     scheduler.add_job(
