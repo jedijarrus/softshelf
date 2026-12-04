@@ -1673,7 +1673,7 @@ async def _choco_action(
 
 def _build_choco_command(
     action: str, package_name: str, version: str | None = None,
-    force: bool = False,
+    force: bool = False, process_check: str = "",
 ) -> str:
     """
     Baut den PowerShell-Wrapper für `choco install/uninstall <name>`. Wird
@@ -1686,6 +1686,10 @@ def _build_choco_command(
     upgrade: `choco install` aktualisiert ein installiertes Paket NICHT —
     es meldet nur „already installed ... try upgrade" mit Exit 0. Ein Update
     braucht deshalb `choco upgrade`.
+
+    process_check (install/upgrade): laeuft einer der Prozesse, bricht der
+    Lauf vor choco mit Exit 9020 ab — wie beim winget-Pfad. Sonst laedt ein
+    Setup, das offene Programme nicht schliessen darf, erst Gigabytes und scheitert.
     """
     if action not in ("install", "upgrade", "uninstall", "downgrade"):
         raise ValueError(f"unsupported choco action: {action}")
@@ -1735,9 +1739,13 @@ def _build_choco_command(
     # Zeilen mit dem echten choco-stdout (inkl. wertvoller Fehlermeldungen
     # wie „vlc is not installed") gehen verloren. Mit „immer exit 0" landen
     # alle stdout-Zeilen sauber bei uns, und Python parsed den Marker.
+    process_check_block = (
+        _build_process_check_block(process_check)
+        if action in ("install", "upgrade") and process_check else ""
+    )
     return f"""$ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-
+{process_check_block}
 $choco = $null
 $cmd = Get-Command choco -ErrorAction SilentlyContinue
 if ($cmd) {{ $choco = $cmd.Source }}
@@ -2657,7 +2665,10 @@ async def dispatch_install_for_agent(
             raise HTTPException(status_code=400, detail="Ungültiger Paketname")
         ver = version_pin or pkg.get("version_pin")
         action = await _choco_action(agent_id, package_name, version_pin=ver, force=force)
-        inner_cmd = _build_choco_command(action, package_name, version=ver, force=force)
+        inner_cmd = _build_choco_command(
+            action, package_name, version=ver, force=force,
+            process_check=pkg.get("process_check") or "",
+        )
         job_id = _generate_job_id()
         cmd = await _build_script_and_bootstrap(inner_cmd, job_id)
         log_id = await _register_or_reuse_log(

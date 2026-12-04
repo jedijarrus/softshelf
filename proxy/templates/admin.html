@@ -6901,7 +6901,7 @@ body.help-active [data-help]:not(.tab)::after {
       <div class="field" id="edit-process-check-field" style="display:none">
         <label>Prozess-Check vor Install</label>
         <input class="input" data-edit="process_check" placeholder="pdf24-Editor,pdf24-Launcher,Acrobat" id="edit-process-check">
-        <div class="hint">Komma-separierte Prozessnamen (mit oder ohne <code>.exe</code>). Wenn einer der Prozesse beim Install-Versuch laeuft, bricht die Installation mit einer klaren Fehlermeldung ab statt dass winget auf die Nase faellt. Beispiel fuer PDF24: <code>pdf24-Editor,pdf24-Launcher</code>.</div>
+        <div class="hint">Komma-separierte Prozessnamen (mit oder ohne <code>.exe</code>). Wenn einer der Prozesse beim Install- oder Update-Versuch laeuft, bricht der Vorgang vor dem Download mit einer klaren Fehlermeldung ab statt dass winget/choco auf die Nase faellt. Beispiel fuer PDF24: <code>pdf24-Editor,pdf24-Launcher</code>.</div>
       </div>
       <div class="field" id="edit-entry-field" style="display:none">
         <label>Entry-Point (Installer im Archiv)</label>
@@ -10974,8 +10974,8 @@ function openEditPanel(name) {
   document.querySelector('[data-edit="hide_uninstall"]').checked = !!pkg.hide_uninstall;
   document.querySelector('[data-edit="process_check"]').value  = pkg.process_check || '';
   document.getElementById('edit-visibility').value = String(parseInt(pkg.hidden_in_kiosk || 0));
-  // process_check Feld nur fuer winget anzeigen
-  document.getElementById('edit-process-check-field').style.display = (pkg.type === 'winget') ? '' : 'none';
+  // process_check Feld nur fuer winget/choco anzeigen
+  document.getElementById('edit-process-check-field').style.display = (pkg.type === 'winget' || pkg.type === 'choco') ? '' : 'none';
   // install_args ist fuer custom UND winget verfuegbar (winget mit Whitelist-validierten Flags)
   const argsField = document.querySelector('[data-edit="install_args"]').closest('.field');
   const argsInput = document.getElementById('edit-install-args');
@@ -11658,6 +11658,8 @@ async function saveEdit() {
         enableBody.install_args = body.install_args || '';
         enableBody.process_check = body.process_check || '';
         enableBody.uninstall_cmd = body.uninstall_cmd || '';
+      } else if (ptype === 'choco') {
+        enableBody.process_check = body.process_check || '';
       }
       await api('PATCH', `/admin/api/enable/${encodeURIComponent(_editingName)}`, enableBody);
     }

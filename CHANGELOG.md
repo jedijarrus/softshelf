@@ -11,6 +11,12 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Changed
 
+- **Prozess-Check auch für choco-Pakete.** Das Feld „Prozess-Check vor
+  Install“ gab es nur für winget. Jetzt prüft auch ein choco-Install oder
+  -Update vorher, ob einer der eingetragenen Prozesse läuft, und bricht dann
+  vor dem Download mit Exit 9020 ab („Das Programm ist noch geöffnet“). Ein
+  Paket, dessen Setup bei offenen Programmen abbricht, lädt so nicht erst
+  mehrere Gigabyte herunter.
 - **Software-Inventur tagsüber statt nachts.** Die Scans um 02:00 (winget)
   und 02:15 UTC (choco) liefen nur auf Rechnern, deren Kiosk sich in den
   letzten 5 Minuten gemeldet hatte — nachts also fast keinen. Jetzt prüft
