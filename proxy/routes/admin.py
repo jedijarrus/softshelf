@@ -4328,6 +4328,12 @@ async def get_agent_software(agent_id: str):
     # in der Whitelist den gleichen Display-Name haben).
     tracked = await database.get_agent_installations(agent_id)
     tracked_pkg_names = {t["package_name"] for t in tracked}
+    # Eigene Pakete mit aelterer Version — auch wenn die Row in Pass 1 ueber
+    # den Tactical-Scan kommt, gleiche Zaehlung wie database.get_pending_updates.
+    tracked_outdated_custom = {
+        t["package_name"] for t in tracked
+        if t.get("outdated") and t.get("type") == "custom"
+    }
 
     def _find_other_match(
         display_name: str, tactical_uninstall: str | None,
@@ -4437,7 +4443,7 @@ async def get_agent_software(agent_id: str):
             "managed_type":      (wpkg.get("type") if wpkg else None),
             "package_name":      wpkg["name"] if wpkg else None,
             "can_activate":      False,
-            "update_available":  False,
+            "update_available":  bool(wpkg and wpkg["name"] in tracked_outdated_custom),
             "os_managed":        False,
         })
 
@@ -5295,34 +5301,23 @@ async def bulk_install_on_agent(agent_id: str, body: BulkInstallBody):
     return {"ok": True, "queued": queued, "skipped": skipped, "agent": agent["hostname"]}
 
 
-@router.post("/admin/api/agents/{agent_id}/update-all", dependencies=[Depends(_require_admin)])
-async def update_all_on_agent(agent_id: str, admin: dict = Depends(_require_admin)):
-    """Alle Updates dieses Agents einreihen — genau die Liste, die das Banner
-    im Agent-Detail zeigt (get_agent_software, update_available).
+async def _queue_agent_updates(
+    agent_id: str, hostname: str, items: list[dict], trig: str,
+) -> tuple[list[str], list[str]]:
+    """Reiht die Update-Items eines Agents (database.get_pending_updates) ein.
 
-    Frueher wurde die Liste hier separat aus winget/choco-State gebaut:
-    nicht freigegebene winget-Programme wurden uebersprungen, choco-Namen
-    lowercase gesucht (nicht gefunden), eigene Pakete gar nicht beachtet —
-    der Button meldete meist '0 Updates gestartet'.
-
-    - freigegebene Pakete (winget/choco/eigene): normaler Install-Pfad
+    - freigegebene Pakete (winget/choco/eigene): normaler Install-Pfad, der
+      selbst upgrade statt install waehlt
     - nicht freigegebene winget-Programme: ad-hoc `winget upgrade --id`
-    Beides laeuft ueber die Warteschlange, also nacheinander."""
+    Beides laeuft ueber die Warteschlange, also nacheinander; die Prioritaet
+    folgt aus trig (admin: interaktiv, bulk: hinter Einzelaktionen).
+    Rueckgabe (eingereiht, uebersprungen mit Grund)."""
     from routes.install import dispatch_install_for_agent, _check_winget_id
     import action_queue
 
-    if not _AGENT_ID_RE.fullmatch(agent_id):
-        raise HTTPException(status_code=400, detail="Ungueltige Agent-ID")
-    agent = await _resolve_agent(agent_id)
-    hostname = agent["hostname"]
-    trig = f"admin:{(admin or {}).get('username') or 'admin'}"
-
-    sw = await get_agent_software(agent_id)
     queued: list[str] = []
     skipped: list[str] = []
-    for it in sw.get("items", []):
-        if not it.get("update_available") or it.get("os_managed"):
-            continue
+    for it in items:
         name = it.get("name") or it.get("package_name") or it.get("winget_id")
         try:
             if it.get("managed") and it.get("package_name"):
@@ -5331,34 +5326,142 @@ async def update_all_on_agent(agent_id: str, admin: dict = Depends(_require_admi
                     skipped.append(f"{name}: nicht mehr freigegeben")
                     continue
                 r = await dispatch_install_for_agent(agent_id, hostname, pkg, triggered_by=trig)
-                dup = bool(r.get("duplicate"))
             elif it.get("winget_id"):
                 wid = _check_winget_id(it["winget_id"])
                 r = await action_queue.enqueue(
                     agent_id, hostname,
                     {"name": wid, "display_name": name, "type": "winget"},
-                    "upgrade", priority=database.PRIO_INTERACTIVE,
+                    "upgrade", priority=database.priority_for(trig),
                     triggered_by=trig, request={"adhoc": True},
                 )
-                dup = bool(r.get("duplicate"))
             else:
                 skipped.append(f"{name}: keine Update-Quelle")
                 continue
         except HTTPException as e:
             skipped.append(f"{name}: {e.detail}")
             continue
-        if dup:
+        if r.get("duplicate"):
             skipped.append(f"{name}: bereits offen")
         else:
             queued.append(name)
+    if skipped:
+        logger.info("update-all %s: uebersprungen: %s", hostname, "; ".join(skipped))
+    return queued, skipped
+
+
+@router.post("/admin/api/agents/{agent_id}/update-all", dependencies=[Depends(_require_admin)])
+async def update_all_on_agent(agent_id: str, admin: dict = Depends(_require_admin)):
+    """Alle Updates dieses Agents einreihen.
+
+    Liste aus database.get_pending_updates — dieselbe, die die Update-
+    Uebersicht auf der Startseite zaehlt und das Banner im Agent-Detail
+    zeigt (get_agent_software rechnet nach denselben Regeln). Pakete mit
+    gestaffeltem Rollout sind hier eingeschlossen: der Admin entscheidet
+    fuer genau diesen Rechner."""
+    if not _AGENT_ID_RE.fullmatch(agent_id):
+        raise HTTPException(status_code=400, detail="Ungueltige Agent-ID")
+    agent = await _resolve_agent(agent_id)
+    hostname = agent["hostname"]
+    trig = f"admin:{(admin or {}).get('username') or 'admin'}"
+
+    items = (await database.get_pending_updates(agent_id)).get(agent_id, [])
+    queued, skipped = await _queue_agent_updates(agent_id, hostname, items, trig)
 
     msg = f"{len(queued)} Update{'' if len(queued) == 1 else 's'} eingereiht"
     if skipped:
         msg += f", {len(skipped)} übersprungen"
-    if skipped:
-        logger.info("update-all %s: uebersprungen: %s", hostname, "; ".join(skipped))
     return {"ok": True, "queued": len(queued), "packages": queued,
             "skipped": skipped, "message": msg, "agent": hostname}
+
+
+@router.get("/admin/api/updates-overview", dependencies=[Depends(_require_admin)])
+async def updates_overview():
+    """Offene Updates pro Rechner fuer die Startseite. Nur DB, kein RMM-
+    Aufruf. Nur Rechner mit mindestens einem Update, meiste zuerst."""
+    pending = await database.get_pending_updates()
+    open_counts = await database.get_open_action_counts()
+    agents = {a["agent_id"]: a for a in await database.get_agents()}
+    rows = []
+    for aid, items in pending.items():
+        a = agents.get(aid)
+        if not a:
+            continue
+        managed = sum(1 for i in items if i["managed"])
+        rows.append({
+            "agent_id":     aid,
+            "hostname":     a.get("hostname") or aid,
+            "ring":         a.get("ring") or 3,
+            "last_seen":    a.get("last_seen"),
+            "count":        len(items),
+            "managed":      managed,
+            "unmanaged":    len(items) - managed,
+            "staged":       sum(1 for i in items if i["managed"] and i["staged"]),
+            "open_actions": open_counts.get(aid, 0),
+            "items": [
+                {"name": i["name"], "managed": i["managed"], "staged": i["staged"],
+                 "kind": i["kind"], "installed_version": i["installed_version"],
+                 "available_version": i["available_version"]}
+                for i in items
+            ],
+        })
+    rows.sort(key=lambda r: (-r["count"], (r["hostname"] or "").lower()))
+    return {
+        "agents": rows,
+        "total_agents":  len(rows),
+        "total_updates": sum(r["count"] for r in rows),
+        "total_staged":  sum(r["staged"] for r in rows),
+    }
+
+
+async def _update_all_agents_bg(plan: list[tuple[str, str, list[dict]]], trig: str) -> None:
+    queued_total = 0
+    skipped_total = 0
+    for agent_id, hostname, items in plan:
+        try:
+            queued, skipped = await _queue_agent_updates(agent_id, hostname, items, trig)
+            queued_total += len(queued)
+            skipped_total += len(skipped)
+        except Exception:
+            logger.exception("update-all-agents: %s fehlgeschlagen", hostname)
+    logger.info("update-all-agents: %d Updates auf %d Rechnern eingereiht, %d uebersprungen",
+                queued_total, len(plan), skipped_total)
+
+
+@router.post("/admin/api/update-all-agents", dependencies=[Depends(_require_admin)])
+async def update_all_agents(admin: dict = Depends(_require_admin)):
+    """Alle offenen Updates auf allen Rechnern einreihen (Startseite).
+
+    Pakete mit gestaffeltem Rollout bleiben aussen vor — die laufen weiter
+    ueber die Ringe. Das Einreihen laeuft im Hintergrund (pro Rechner ein
+    Online-Check beim Anstossen der Warteschlange); die Antwort nennt, was
+    eingereiht wird. Prioritaet bulk: Einzelaktionen und Kiosk-Klicks
+    laufen vor."""
+    user = (admin or {}).get("username") or "admin"
+    trig = f"bulk:{user}"
+    pending = await database.get_pending_updates()
+    agents = {a["agent_id"]: a for a in await database.get_agents()}
+    plan: list[tuple[str, str, list[dict]]] = []
+    staged_skipped = 0
+    for aid, items in pending.items():
+        a = agents.get(aid)
+        if not a:
+            continue
+        todo = [i for i in items if not (i["managed"] and i["staged"])]
+        staged_skipped += len(items) - len(todo)
+        if todo:
+            plan.append((aid, a.get("hostname") or aid, todo))
+    plan.sort(key=lambda p: (p[1] or "").lower())
+    n_updates = sum(len(p[2]) for p in plan)
+    if plan:
+        _spawn_bg(_update_all_agents_bg(plan, trig))
+    logger.info("update-all-agents von %s: %d Updates auf %d Rechnern, %d Rollout-Pakete ausgelassen",
+                user, n_updates, len(plan), staged_skipped)
+    msg = (f"{n_updates} Update{'' if n_updates == 1 else 's'} auf {len(plan)} "
+           f"Rechner{'' if len(plan) == 1 else 'n'} werden eingereiht")
+    if staged_skipped:
+        msg += f", {staged_skipped} mit Rollout ausgelassen"
+    return {"ok": True, "agents": len(plan), "updates": n_updates,
+            "staged_skipped": staged_skipped, "message": msg}
 
 
 @router.post("/admin/api/packages/{name}/update-all", dependencies=[Depends(_require_admin)])

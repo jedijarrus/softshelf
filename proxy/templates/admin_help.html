@@ -119,7 +119,7 @@
 <table class="doc-table">
   <thead><tr><th>Gruppe</th><th>Tab</th><th>Zweck</th></tr></thead>
   <tbody>
-    <tr><td rowspan="1"></td><td><b>Übersicht</b></td><td>Dashboard: KPIs, offene Fehler, aktive Rollouts, Top-outdated.</td></tr>
+    <tr><td rowspan="1"></td><td><b>Übersicht</b></td><td>Dashboard: KPIs, offene Updates pro Rechner (mit „Alle Rechner updaten“), offene Fehler, aktive Rollouts, Top-outdated.</td></tr>
     <tr><td rowspan="2" class="doc-td-group">Software</td><td><b>Pakete</b></td><td>Whitelist verwalten: freigeben, taggen (required/staged), Scope-Einstellung, Version-Pin, Notizen.</td></tr>
     <tr><td><b>Verteilung</b></td><td>Wer hat was: Tabelle mit Paket-State pro Flotte, Slide-Over mit Agent-Liste.</td></tr>
     <tr><td rowspan="3" class="doc-td-group">Verwaltung</td><td><b>Profile</b></td><td>Paket-Bundles für Teams/Rollen. Auto-Update optional.</td></tr>
@@ -832,6 +832,16 @@
 <div class="doc-callout info">
   <b>Stage-Picker:</b> Bei jedem Dispatch erscheint ein Modal mit Radio-Buttons für Ring 1 / Ring 2 / Ring 3 / Alle Test-Ringe / Nur Produktion / Alle Agents. Bei staged_rollout-Paketen ist „Alle Agents" deaktiviert.
 </div>
+
+<h3>Offene Updates pro Rechner (Übersicht)</h3>
+<p>Das Panel <b>Offene Updates pro Rechner</b> auf der Übersicht dreht die Sicht um: pro Rechner statt pro Paket, die meisten Updates zuerst (erst 15, dann „Alle anzeigen“).</p>
+<ul>
+  <li><b>Gezählt</b> wird wie im Agent-Detail: freigegebene winget-, choco- und eigene Pakete mit neuerer Version, dazu nicht freigegebene winget-Programme. Pakete, die Windows selbst pflegt, zählen nicht. Grundlage ist der letzte Scan, nicht der Live-Stand.</li>
+  <li><b>Punkt</b> vor dem Namen: grün = Kiosk in den letzten 5 Minuten gemeldet, gelb = heute, grau = länger nicht.</li>
+  <li><b>„x in Arbeit“</b>: Aktionen dieses Rechners, die gerade warten oder laufen.</li>
+  <li><b>Zeilen-Klick</b> öffnet das Agent-Detail, <b>Updaten</b> reiht alle Updates dieses Rechners ein — genau wie „Alle updaten“ im Agent-Detail, inklusive Paketen mit gestaffeltem Rollout.</li>
+  <li><b>Alle Rechner updaten</b> reiht nach Bestätigung alle Updates aller Rechner ein. Pakete mit gestaffeltem Rollout bleiben außen vor (die laufen über die Ringe). Priorität „bulk“: Einzelaktionen und Kiosk-Klicks laufen vor, pro Rechner läuft immer nur eine Installation. Offline-Rechner bekommen die Updates, sobald sie wieder erreichbar sind.</li>
+</ul>
 </section>
 
 <!-- ═══════════════════════════════════════════════════════════════════ -->

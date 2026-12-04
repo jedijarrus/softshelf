@@ -9,8 +9,26 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ## [Unreleased]
 
+### Added
+
+- **Startseite: offene Updates pro Rechner.** Neues Panel unter den KPIs:
+  jeder Rechner mit offenen Updates, die meisten zuerst, mit Ring,
+  Online-Status, den betroffenen Programmen (freigegeben / nicht
+  freigegebene winget-Programme / mit Rollout) und den gerade laufenden
+  Aktionen. „Updaten“ pro Zeile reiht alle Updates dieses Rechners ein;
+  „Alle Rechner updaten“ reiht nach Bestätigung alles flottenweit ein
+  (Priorität bulk, Einzelaktionen laufen vor). Pakete mit gestaffeltem
+  Rollout bleiben dabei außen vor, die laufen weiter über die Ringe.
+  Gezählt wird nur aus der DB (`GET /admin/api/updates-overview`,
+  `POST /admin/api/update-all-agents`), ohne RMM-Aufruf pro Rechner.
+
 ### Changed
 
+- **„Alle updaten“ im Agent-Detail nutzt dieselbe Liste wie die
+  Startseite** (`database.get_pending_updates`) statt der Software-Liste aus
+  dem RMM: Zahl im Panel und eingereihte Updates stimmen überein. Eigene
+  Pakete mit älterer Version zählen jetzt auch dann als Update, wenn der
+  RMM-Software-Scan sie bereits kennt.
 - **Prozess-Check auch für choco-Pakete.** Das Feld „Prozess-Check vor
   Install“ gab es nur für winget. Jetzt prüft auch ein choco-Install oder
   -Update vorher, ob einer der eingetragenen Prozesse läuft, und bricht dann
@@ -40,6 +58,9 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **Primär-Buttons im Dark-Theme lesbar.** `.btn-primary` hatte feste weiße
+  Schrift auf `var(--fg)` — im Dark-Theme hell auf hell. Die Schrift nimmt
+  jetzt `var(--bg)`.
 - **Updates stehen schon in der Warteschlange als Update.** Einzel-Update
   und „Alle updaten“ im Agent-Detail, Push-Update, Rollouts und Vormerken
   für offline Rechner reihten freigegebene winget- und choco-Pakete als
@@ -48,17 +69,13 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
   schon beim Einreihen genauso bestimmt wie beim Zustellen
   (`intended_install_action`).
 - **choco-Updates installieren wirklich.** Kiosk-„Updaten“, Push-Update und
-  Rollouts schickten für choco-Pakete Chocolatey v2.7.5
-Package name is required. Please pass at least one package name to install.; choco aktualisiert ein
+  Rollouts schickten für choco-Pakete `choco install`; choco aktualisiert ein
   installiertes Paket damit nicht, sondern meldet „already installed … try
   upgrade“ mit Exit 0 — der Lauf galt als erfolgreich, die alte Version blieb.
-  Meldet der Scan ein Update, läuft jetzt Chocolatey v2.7.5
-Package name is required. Please pass at least one package name to upgrade. (mit gepinnter
-  Version, falls gesetzt); Reinstall bleibt Chocolatey v2.7.5
-Package name is required. Please pass at least one package name to install., eine
-  Neuinstallation Chocolatey v2.7.5
-Package name is required. Please pass at least one package name to install.. „… is the latest version available“ gilt
-  als Erfolg, ein per Chocolatey v2.7.5 festgehaltenes Paket als Fehler.
+  Meldet der Scan ein Update, läuft jetzt `choco upgrade` (mit gepinnter
+  Version, falls gesetzt); Reinstall bleibt `choco install --force`, eine
+  Neuinstallation `choco install`. „… is the latest version available“ gilt
+  als Erfolg, ein per `choco pin` festgehaltenes Paket als Fehler.
 
 - **winget-Update mit anderer Installer-Technologie wird nicht mehr täglich
   angeboten.** Nennt das Manifest der neuen Version einen anderen

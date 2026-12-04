@@ -3868,6 +3868,126 @@ async def get_top_outdated_packages(limit: int = 10) -> list[dict]:
     return combined[:limit]
 
 
+async def get_pending_updates(agent_id: str | None = None) -> dict[str, list[dict]]:
+    """Offene Updates pro Agent, nur aus der DB (kein RMM-Aufruf).
+
+    Dieselben Quellen wie das Agent-Detail (routes.admin.get_agent_software):
+      - winget: agent_winget_state mit available_version, ohne Pakete, die
+        Windows selbst pflegt (is_os_managed). managed = in der Whitelist
+        als winget-Paket, sonst ein nicht freigegebenes Programm (ad-hoc
+        `winget upgrade --id`).
+      - choco:  agent_choco_state mit available_version, nur freigegebene.
+      - custom: agent_installations mit aelterer version_id als aktuell.
+    Gesperrte Agents fehlen. Rueckgabe {agent_id: [item, ...]}, Items mit
+    kind, name, package_name (None bei nicht freigegeben), winget_id,
+    managed, staged, installed_version, available_version.
+    """
+    from winget_catalog import is_os_managed
+
+    one = "AND x.agent_id = ? " if agent_id else ""
+    args = (agent_id,) if agent_id else ()
+    base = (
+        "JOIN agents a ON a.agent_id = x.agent_id "
+        "LEFT JOIN agent_blocklist b ON b.agent_id = x.agent_id "
+    )
+    out: dict[str, list[dict]] = {}
+
+    def _add(aid: str, item: dict) -> None:
+        out.setdefault(aid, []).append(item)
+
+    async with _db() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT x.agent_id, x.winget_id, x.installed_version, x.available_version, "
+            "       p.display_name, COALESCE(p.type, 'choco') AS ptype, "
+            "       COALESCE(p.staged_rollout, 0) AS staged "
+            "FROM agent_winget_state x " + base +
+            "LEFT JOIN packages p ON p.name = x.winget_id "
+            "WHERE b.agent_id IS NULL "
+            "  AND x.available_version IS NOT NULL AND x.available_version != '' " + one,
+            args,
+        ) as cur:
+            for r in await cur.fetchall():
+                wid = r["winget_id"]
+                if is_os_managed(wid):
+                    continue
+                managed = r["display_name"] is not None and r["ptype"] == "winget"
+                _add(r["agent_id"], {
+                    "kind":              "winget",
+                    "name":              (r["display_name"] if managed else None) or wid,
+                    "package_name":      wid if managed else None,
+                    "winget_id":         wid,
+                    "managed":           managed,
+                    "staged":            bool(r["staged"]) if managed else False,
+                    "installed_version": r["installed_version"],
+                    "available_version": r["available_version"],
+                })
+
+        async with db.execute(
+            "SELECT x.agent_id, x.installed_version, x.available_version, "
+            "       p.name AS package_name, p.display_name, "
+            "       COALESCE(p.staged_rollout, 0) AS staged "
+            "FROM agent_choco_state x " + base +
+            "JOIN packages p ON p.name = x.choco_name COLLATE NOCASE "
+            "             AND COALESCE(p.type, 'choco') = 'choco' "
+            "WHERE b.agent_id IS NULL "
+            "  AND x.available_version IS NOT NULL AND x.available_version != '' " + one,
+            args,
+        ) as cur:
+            for r in await cur.fetchall():
+                _add(r["agent_id"], {
+                    "kind":              "choco",
+                    "name":              r["display_name"] or r["package_name"],
+                    "package_name":      r["package_name"],
+                    "winget_id":         None,
+                    "managed":           True,
+                    "staged":            bool(r["staged"]),
+                    "installed_version": r["installed_version"],
+                    "available_version": r["available_version"],
+                })
+
+        async with db.execute(
+            "SELECT x.agent_id, x.package_name, p.display_name, "
+            "       COALESCE(p.staged_rollout, 0) AS staged, "
+            "       v.version_label AS installed_label, cv.version_label AS current_label "
+            "FROM agent_installations x " + base +
+            "JOIN packages p ON p.name = x.package_name AND p.type = 'custom' "
+            "LEFT JOIN package_versions v  ON v.id  = x.version_id "
+            "LEFT JOIN package_versions cv ON cv.id = p.current_version_id "
+            "WHERE b.agent_id IS NULL "
+            "  AND x.version_id IS NOT NULL AND p.current_version_id IS NOT NULL "
+            "  AND x.version_id != p.current_version_id " + one,
+            args,
+        ) as cur:
+            for r in await cur.fetchall():
+                _add(r["agent_id"], {
+                    "kind":              "custom",
+                    "name":              r["display_name"] or r["package_name"],
+                    "package_name":      r["package_name"],
+                    "winget_id":         None,
+                    "managed":           True,
+                    "staged":            bool(r["staged"]),
+                    "installed_version": r["installed_label"],
+                    "available_version": r["current_label"],
+                })
+
+    for items in out.values():
+        items.sort(key=lambda i: (not i["managed"], (i["name"] or "").lower()))
+    return out
+
+
+async def get_open_action_counts() -> dict[str, int]:
+    """Offene Aktionen (wartend oder laufend) pro Agent — fuer die
+    Update-Uebersicht, damit eingereihte Updates sichtbar sind."""
+    async with _db() as db:
+        async with db.execute(
+            "SELECT agent_id, COUNT(*) FROM action_log "
+            "WHERE status IN ('queued', 'pending', 'running') "
+            "GROUP BY agent_id"
+        ) as cur:
+            return {r[0]: r[1] for r in await cur.fetchall()}
+
+
 async def get_inventory_scan_agents() -> list[dict]:
     """
     Alle registrierten, nicht gebannten Agents mit dem Stand der laufenden

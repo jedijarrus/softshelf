@@ -431,7 +431,9 @@ input, select, textarea { font-family: inherit; font-size: inherit; color: inher
 }
 
 .btn-primary {
-  color: #fff;
+  /* var(--bg) statt #fff: im Dark-Theme ist --fg hell, weisse Schrift
+     waere darauf unlesbar. */
+  color: var(--bg);
   background: var(--fg);
   border-color: var(--fg);
 }
@@ -1039,6 +1041,7 @@ body.is-viewer button[onclick^="uninstallOnAgent"],
 body.is-viewer button[onclick^="agentSoftware"],
 body.is-viewer button[onclick^="agentWinget"],
 body.is-viewer button[onclick^="agentUpdateAll"],
+body.is-viewer button[onclick^="homeUpdate"],
 body.is-viewer button[onclick*="updateSingleClient"],
 body.is-viewer button[onclick^="fleetUpdatePackage"],
 body.is-viewer button[onclick^="bulk"],
@@ -1842,6 +1845,41 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
 .home-row .hr-pkg code { font-family: var(--mono); font-size: 11px; color: var(--fg-3); }
 .home-row .hr-msg { color: var(--fg-4); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .home-row .hr-time { text-align: right; color: var(--fg-5); font-size: 11px; white-space: nowrap; }
+
+/* Startseite: offene Updates pro Rechner */
+.upd-head-meta { font-weight: 400; color: var(--fg-4); text-transform: none; letter-spacing: 0; margin-left: 6px; }
+.upd-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.1fr) 96px 44px minmax(160px, 3fr) 96px 84px;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .1s;
+}
+.upd-row:hover { background: var(--bg-soft); }
+.upd-row:last-child { border-bottom: none; }
+.upd-host { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 500; color: var(--fg); }
+.upd-host span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upd-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; box-shadow: inset 0 0 0 1px var(--fg-4); }
+.upd-dot.status-online { background: var(--green); box-shadow: none; }
+.upd-dot.status-active { background: var(--amber); box-shadow: none; }
+.upd-count { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--fg); text-align: right; font-variant-numeric: tabular-nums; }
+.upd-detail { min-width: 0; }
+.upd-names { color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upd-split { color: var(--fg-5); font-size: 11px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upd-open { font-size: 11px; color: var(--blue); white-space: nowrap; }
+.upd-row .btn { justify-self: end; }
+.upd-row .ring-badge { justify-self: start; }
+.upd-more { padding: 8px 16px; border-top: 1px solid var(--border); font-size: 12px; }
+.upd-more button { background: none; border: 0; padding: 0; color: var(--fg-4); cursor: pointer; font: inherit; }
+.upd-more button:hover { color: var(--fg); }
+@media (max-width: 900px) {
+  .upd-row { grid-template-columns: minmax(120px, 1fr) 44px minmax(120px, 2fr) 84px; }
+  .upd-row .ring-badge, .upd-row .upd-open-cell { display: none; }
+}
 
 /* ─── FEHLER TAB ──────────────────────────────────────────────────────── */
 .err-table {
@@ -9074,13 +9112,16 @@ async function loadHome() {
   const el = document.getElementById('main-home');
   el.innerHTML = '<div class="loading-block"><span class="spinner lg"></span><span class="loading-label">Lade</span></div>';
   try {
-    const [d, rlt, tq] = await Promise.all([
+    const [d, rlt, tq, upd] = await Promise.all([
       api('GET', '/admin/api/dashboard'),
       api('GET', '/admin/api/rollouts?status=active').catch(() => ({rollouts: []})),
       api('GET', '/admin/api/tactical-queue').catch(() => ({active_count:0,waiting_count:0,active:[]})),
+      api('GET', '/admin/api/updates-overview').catch(() => null),
+      _ensureRingLabels(),
     ]);
     d._active_rollouts = rlt.rollouts || [];
     d._tactical_queue = tq;
+    _homeUpdates = upd;
     renderHome(d);
   } catch (e) {
     el.innerHTML = `<div class="empty"><h3>Fehler</h3><p>${esc(e.message)}</p></div>`;
@@ -9111,6 +9152,137 @@ function _renderTacticalQueue(tq) {
     </div>
     <div style="padding:0 16px 12px">${rows || '<div style="font-size:12px;color:var(--fg-5);padding:8px 0">Keine aktiven Commands</div>'}</div>
   </div>`;
+}
+
+// ── Startseite: offene Updates pro Rechner ──────────────────────────────────
+let _homeUpdates = null;        // letzte Antwort von /admin/api/updates-overview
+let _homeUpdShowAll = false;    // alle Zeilen statt der ersten 15
+const _HOME_UPD_ROWS = 15;
+
+function _renderHomeUpdates(u) {
+  if (!u) {
+    return `<div class="home-panel" style="margin-bottom:16px">
+      <div class="home-panel-head"><h3>Offene Updates pro Rechner</h3></div>
+      <div class="empty-mini">Konnte nicht geladen werden.</div>
+    </div>`;
+  }
+  const rows = u.agents || [];
+  const unmanaged = rows.reduce((s, r) => s + (r.unmanaged || 0), 0);
+  const meta = rows.length
+    ? `${rows.length} Rechner · ${u.total_updates} Update${u.total_updates === 1 ? '' : 's'}`
+      + (unmanaged ? ` · davon ${unmanaged} nicht freigegeben` : '')
+    : '';
+  const shown = _homeUpdShowAll ? rows : rows.slice(0, _HOME_UPD_ROWS);
+  const body = rows.length
+    ? shown.map(r => {
+        const st = agentStatus(r.last_seen);
+        const ring = (r.ring >= 1 && r.ring <= 3) ? r.ring : 3;
+        const ringLbl = _ringLabels[ring] || `Ring ${ring}`;
+        const names = (r.items || []).slice(0, 6).map(i => esc(i.name)).join(', ')
+          + ((r.items || []).length > 6 ? ` +${r.items.length - 6}` : '');
+        const split = [];
+        if (r.managed) split.push(`${r.managed} freigegeben`);
+        if (r.unmanaged) split.push(`${r.unmanaged} winget nicht freigegeben`);
+        if (r.staged) split.push(`${r.staged} mit Rollout`);
+        const title = (r.items || []).map(i =>
+          `${i.name}: ${i.installed_version || '?'} → ${i.available_version || '?'}`).join('\n');
+        return `
+          <div class="upd-row" onclick="openAgentFromHome(${jsStr(r.agent_id)}, ${jsStr(r.hostname)})">
+            <div class="upd-host" title="${esc(st.label)} · zuletzt ${esc(fmtDt(r.last_seen))}">
+              <span class="upd-dot ${st.cls}"></span><span>${esc(r.hostname)}</span>
+            </div>
+            <span class="ring-badge ring-${ring}">${esc(ringLbl)}</span>
+            <div class="upd-count">${r.count}</div>
+            <div class="upd-detail" title="${esc(title)}">
+              <div class="upd-names">${names}</div>
+              <div class="upd-split">${esc(split.join(' · '))}</div>
+            </div>
+            <div class="upd-open-cell">${r.open_actions ? `<span class="upd-open">${r.open_actions} in Arbeit</span>` : ''}</div>
+            <button class="btn btn-ghost btn-sm" onclick="homeUpdateAgent(event, ${jsStr(r.agent_id)}, this)">Updaten</button>
+          </div>`;
+      }).join('')
+    : '<div class="empty-mini">Alle Rechner sind aktuell.</div>';
+  const more = rows.length > _HOME_UPD_ROWS
+    ? `<div class="upd-more"><button onclick="_homeUpdToggleAll()">${_homeUpdShowAll ? 'Weniger anzeigen' : `Alle ${rows.length} anzeigen`}</button></div>`
+    : '';
+  const allBtn = rows.length
+    ? `<button class="btn btn-primary btn-sm" onclick="homeUpdateAllAgents(this)">Alle Rechner updaten</button>`
+    : '';
+  return `<div class="home-panel" style="margin-bottom:16px">
+    <div class="home-panel-head">
+      <h3>Offene Updates pro Rechner${meta ? `<span class="upd-head-meta">${esc(meta)}</span>` : ''}</h3>
+      ${allBtn}
+    </div>
+    <div class="home-rows">${body}</div>
+    ${more}
+  </div>`;
+}
+
+function _paintHomeUpdates() {
+  const el = document.getElementById('home-updates');
+  if (el) el.innerHTML = _renderHomeUpdates(_homeUpdates);
+}
+
+function _homeUpdToggleAll() {
+  _homeUpdShowAll = !_homeUpdShowAll;
+  _paintHomeUpdates();
+}
+
+async function _reloadHomeUpdates() {
+  try {
+    _homeUpdates = await api('GET', '/admin/api/updates-overview');
+    _paintHomeUpdates();
+  } catch (e) {}
+}
+
+async function homeUpdateAgent(ev, agentId, btn) {
+  if (ev) ev.stopPropagation();
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '…';
+  try {
+    const r = await api('POST', `/admin/api/agents/${encodeURIComponent(agentId)}/update-all`);
+    toast(`${r.agent || ''}: ${r.message || 'eingereiht'}`);
+    if (r.skipped && r.skipped.length) console.info('Update-all übersprungen:', r.skipped);
+    setTimeout(_reloadHomeUpdates, 1500);
+  } catch (e) {
+    btn.disabled = false;
+    btn.innerHTML = orig;
+  }
+}
+
+function homeUpdateAllAgents(btn) {
+  const u = _homeUpdates || {};
+  const agents = u.agents || [];
+  const staged = u.total_staged || 0;
+  const n = (u.total_updates || 0) - staged;
+  const nAgents = agents.filter(r => r.count - (r.staged || 0) > 0).length;
+  let text = `${n} Update${n === 1 ? '' : 's'} auf ${nAgents} Rechner${nAgents === 1 ? '' : 'n'} `
+    + 'kommen in die Warteschlange und laufen pro Rechner nacheinander. '
+    + 'Offline-Rechner bekommen sie, sobald sie wieder erreichbar sind.';
+  if (staged) {
+    text += ` ${staged} Update${staged === 1 ? '' : 's'} von Paketen mit gestaffeltem Rollout `
+      + 'bleiben außen vor, die laufen weiter über die Ringe.';
+  }
+  if (n <= 0) {
+    toast('Nur Rollout-Pakete offen — die laufen über die Ringe.');
+    return;
+  }
+  showConfirm('Alle Rechner updaten', text, async () => {
+    btn.disabled = true;
+    const orig = btn.innerHTML;
+    btn.innerHTML = '…';
+    try {
+      const r = await api('POST', '/admin/api/update-all-agents');
+      toast(r.message || 'Updates werden eingereiht');
+      setTimeout(_reloadHomeUpdates, 4000);
+    } catch (e) {
+      // api() zeigt den Fehler schon als Toast
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = orig;
+    }
+  }, 'Alle updaten', 'btn-primary');
 }
 
 function openUpdatesView() {
@@ -9219,6 +9391,7 @@ function renderHome(d) {
         <div class="rollout-rows">${rolloutRows}</div>
       </div>` : ''}
     ${_renderTacticalQueue(d._tactical_queue)}
+    <div id="home-updates">${_renderHomeUpdates(_homeUpdates)}</div>
     <div class="home-grid">
       <div class="home-panel">
         <div class="home-panel-head">
