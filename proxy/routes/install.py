@@ -1671,6 +1671,28 @@ async def _choco_action(
     return "upgrade"
 
 
+async def intended_install_action(
+    agent_id: str, pkg: dict, *,
+    version_pin: str | None = None, force: bool = False,
+) -> str:
+    """install oder upgrade — genau so, wie dispatch_install_for_agent es
+    beim Zustellen entscheidet. Schon beim Einreihen benutzt, damit
+    Warteschlange, Verlauf und Kiosk ein Update als Update zeigen."""
+    ptype = pkg.get("type") or "choco"
+    if force:
+        return "install"
+    if ptype == "winget":
+        st = (await database.get_agent_winget_state(agent_id)).get(pkg["name"])
+        if st and st.get("installed_version") and st.get("available_version"):
+            return "upgrade"
+        return "install"
+    if ptype == "choco":
+        return await _choco_action(
+            agent_id, pkg["name"], version_pin=version_pin or pkg.get("version_pin"),
+        )
+    return "install"
+
+
 def _build_choco_command(
     action: str, package_name: str, version: str | None = None,
     force: bool = False, process_check: str = "",
@@ -1974,25 +1996,18 @@ async def install_package(
         raise HTTPException(status_code=404, detail="Paket nicht freigegeben")
 
     ptype = pkg.get("type") or "choco"
-    action = "install"
     # Validierung VOR dem Einreihen — ein kaputter Eintrag soll nicht erst
     # beim Zustellen auffallen.
     if ptype == "winget":
         _check_winget_id(body.package_name)
-        st = (await database.get_agent_winget_state(agent_id)).get(body.package_name)
-        if st and st.get("installed_version") and st.get("available_version"):
-            action = "upgrade"
     else:
         if not _is_safe_package_name(body.package_name):
             raise HTTPException(status_code=400, detail="Ungültiger Paketname")
-        if ptype == "choco":
-            action = await _choco_action(
-                agent_id, body.package_name, version_pin=pkg.get("version_pin"),
-            )
         if ptype == "plugin" and not pkg.get("sha256"):
             raise HTTPException(status_code=500, detail="Plugin-Paket ohne Datei-Hash")
         if ptype == "custom" and not pkg.get("sha256"):
             raise HTTPException(status_code=500, detail="Custom-Paket ohne Datei-Hash")
+    action = await intended_install_action(agent_id, pkg)
 
     await _kiosk_guard(agent_id, pkg, action)
     res = await action_queue.enqueue(
@@ -2533,8 +2548,11 @@ async def dispatch_install_for_agent(
     # Agent, DB-erzwungen. version_pin/force reisen im request mit, damit
     # z.B. ein Rollout-Pin beim Warten nicht verloren geht.
     if existing_log_id is None and workflow_run_id is None:
+        action = await intended_install_action(
+            agent_id, pkg, version_pin=version_pin, force=force,
+        )
         return await _enqueue_dispatch(
-            agent_id, hostname, pkg, "install", triggered_by=triggered_by,
+            agent_id, hostname, pkg, action, triggered_by=triggered_by,
             request={"version_pin": version_pin, "force": bool(force)},
         )
 

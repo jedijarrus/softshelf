@@ -3365,9 +3365,18 @@ async def queue_command(body: QueueCommandBody, admin: dict = Depends(_require_a
     pkg = await database.get_package(body.package_name)
     if not pkg:
         raise HTTPException(status_code=404, detail="Paket nicht gefunden")
+    action = body.action
+    if action == "install":
+        # Update eines installierten winget/choco-Pakets als upgrade vormerken
+        from routes.install import intended_install_action
+        action = await intended_install_action(body.agent_id, pkg)
     existing = await database.has_pending_action(
-        body.agent_id, body.package_name, action=body.action,
+        body.agent_id, body.package_name, action=action,
     )
+    if not existing and action == "upgrade":
+        existing = await database.has_pending_action(
+            body.agent_id, body.package_name, action="install",
+        )
     if existing:
         raise HTTPException(
             status_code=409,
@@ -3382,7 +3391,7 @@ async def queue_command(body: QueueCommandBody, admin: dict = Depends(_require_a
         package_name=pkg["name"],
         display_name=pkg.get("display_name") or pkg["name"],
         pkg_type=pkg.get("type") or "custom",
-        action=body.action,
+        action=action,
         triggered_by=f"admin:{(admin or {}).get('username') or 'admin'}",
     )
     return {"ok": True, "log_id": log_id, "message": "Befehl vorgemerkt."}

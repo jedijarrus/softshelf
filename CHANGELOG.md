@@ -40,6 +40,13 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **Updates stehen schon in der Warteschlange als Update.** Einzel-Update
+  und „Alle updaten“ im Agent-Detail, Push-Update, Rollouts und Vormerken
+  für offline Rechner reihten freigegebene winget- und choco-Pakete als
+  `install` ein; erst beim Zustellen wurde daraus `upgrade`. Warteschlange
+  und Verlauf zeigten so „Install“ für ein Update. Die Aktion wird jetzt
+  schon beim Einreihen genauso bestimmt wie beim Zustellen
+  (`intended_install_action`).
 - **choco-Updates installieren wirklich.** Kiosk-„Updaten“, Push-Update und
   Rollouts schickten für choco-Pakete Chocolatey v2.7.5
 Package name is required. Please pass at least one package name to install.; choco aktualisiert ein
