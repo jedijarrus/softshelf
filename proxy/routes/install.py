@@ -659,8 +659,16 @@ function Ensure-VCLibsInPath {
     $env:PATH = "$env:PATH;$($vcDir.FullName)"
 }
 function Find-WingetExe {
-    $cmd = Get-Command winget -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
+    # App-Alias (...\AppData\Local\Microsoft\WindowsApps\winget.exe) nur aus dem
+    # eigenen Profil: Steht der Alias-Ordner eines Benutzers im Maschinen-PATH,
+    # findet Get-Command ihn auch unter SYSTEM, starten laesst er sich dort aber
+    # nicht ("Das System kann auf die Datei nicht zugreifen").
+    $own = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { '' }
+    $cmd = Get-Command winget -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and ($cmd.Source -notmatch '\\AppData\\Local\\Microsoft\\WindowsApps\\' -or $cmd.Source -eq $own)) {
+        return $cmd.Source
+    }
+    if ($own -and (Test-Path -LiteralPath $own)) { return $own }
     $base = 'C:\Program Files\WindowsApps'
     if (-not (Test-Path -LiteralPath $base)) { return $null }
     $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue `
@@ -889,6 +897,9 @@ def _winget_run_as_user(winget_id: str, pkg: dict | None) -> bool:
 # install_timeout bekommen den, gedeckelt unter dem Server-Watchdog.
 _WINGET_TIMEOUT_DEFAULT_S = 45 * 60
 _WINGET_TIMEOUT_EXIT = 9031
+# winget liess sich nicht starten (Runner bekam keinen Exit-Code). Ohne den
+# eigenen Code endete der Runner mit 0 und die Aktion galt als Erfolg.
+_WINGET_START_FAILED_EXIT = 9032
 
 
 async def _winget_timeout_s(pkg: dict | None) -> int:
@@ -1391,7 +1402,18 @@ if ($wingetExe) {{
     $sfwRunner = Join-Path $env:TEMP ('sfw_' + [guid]::NewGuid().ToString('N') + '.ps1')
     Set-Content -Path $sfwRunner -Encoding UTF8 -Value @'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-& $args[0] {winget_args} 2>&1 | Out-File -FilePath $args[1] -Encoding utf8 -Width 4096
+$sfStartErr = ''
+try {{
+    & $args[0] {winget_args} 2>&1 | Out-File -FilePath $args[1] -Encoding utf8 -Width 4096
+}} catch {{
+    $sfE = $_.Exception
+    $sfStartErr = if ($sfE.InnerException) {{ [string]$sfE.InnerException.Message }} else {{ [string]$sfE.Message }}
+}}
+if ($null -eq $LASTEXITCODE) {{
+    ('SOFTSHELF_WINGET_START_FAILED: winget liess sich nicht starten (' + $args[0] + ') ' + $sfStartErr) |
+        Out-File -FilePath $args[1] -Encoding utf8 -Width 4096 -Append
+    exit {_WINGET_START_FAILED_EXIT}
+}}
 exit $LASTEXITCODE
 '@
     _sfRunWinget $sfwRunner $wingetExe ($sfwRunner + '.out') {int(timeout_s)} '{safe_app}'
@@ -1862,6 +1884,7 @@ _EXIT_REASON = {
     9030: "Die zugehörige Anwendung für dieses Plugin ist nicht installiert.",
     -1978334964: "Installation abgebrochen — meist ist das Programm noch geöffnet. Bitte schließen und erneut versuchen.",
     9031: "Installation hing und wurde nach Zeitlimit abgebrochen. Bitte offene Programme schließen und erneut versuchen.",
+    9032: "winget ließ sich auf dem Gerät nicht starten.",
     1602: "Installation wurde abgebrochen.",
     1603: "Schwerer Fehler im Installer.",
     1605: "Das Programm ist nicht installiert.",

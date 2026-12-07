@@ -56,8 +56,16 @@ function Ensure-VCLibsInPath {
     $env:PATH = "$env:PATH;$($vcDir.FullName)"
 }
 function Find-WingetExe {
-    $cmd = Get-Command winget -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
+    # App-Alias (...\AppData\Local\Microsoft\WindowsApps\winget.exe) nur aus dem
+    # eigenen Profil: Steht der Alias-Ordner eines Benutzers im Maschinen-PATH,
+    # findet Get-Command ihn auch unter SYSTEM, starten laesst er sich dort aber
+    # nicht ("Das System kann auf die Datei nicht zugreifen").
+    $own = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { '' }
+    $cmd = Get-Command winget -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and ($cmd.Source -notmatch '\\AppData\\Local\\Microsoft\\WindowsApps\\' -or $cmd.Source -eq $own)) {
+        return $cmd.Source
+    }
+    if ($own -and (Test-Path -LiteralPath $own)) { return $own }
     $base = 'C:\Program Files\WindowsApps'
     if (-not (Test-Path -LiteralPath $base)) { return $null }
     $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue `
@@ -121,6 +129,15 @@ try {
     if (Test-Path -LiteralPath $exportPath) {
         $installedJson = [System.IO.File]::ReadAllText($exportPath)
     }
+} catch [System.Management.Automation.ApplicationFailedException] {
+    # winget startet gar nicht: als Fehler melden, sonst ersetzt der Server
+    # den Stand des Rechners durch eine leere Liste.
+    Remove-Item -LiteralPath $exportPath -ErrorAction SilentlyContinue
+    $e = $_.Exception
+    $msg = if ($e.InnerException) { $e.InnerException.Message } else { $e.Message }
+    $err = @{ ok = $false; error = ('winget_start_failed: ' + $wingetExe + ': ' + $msg) } | ConvertTo-Json -Compress
+    Write-Output $err
+    exit 0
 } catch {
     $installedJson = ''
 } finally {

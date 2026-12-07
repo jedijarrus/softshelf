@@ -58,6 +58,18 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **winget meldete Erfolg, ohne zu laufen.** Stand der App-Alias-Ordner
+  eines Benutzers (`C:\Users\<name>\AppData\Local\Microsoft\WindowsApps`)
+  im Maschinen-PATH, nahm die winget-Suche unter SYSTEM diesen Alias. Der
+  laesst sich nur vom Benutzer selbst starten; der Aufruf scheiterte ohne
+  Exit-Code, und die Aktion ging nach wenigen Sekunden ohne winget-Ausgabe
+  als Erfolg durch. Die Inventur meldete auf solchen Rechnern eine leere
+  Liste, alle winget-Programme galten als nicht installiert. Jetzt nimmt
+  `Find-WingetExe` einen App-Alias nur aus dem eigenen Profil und sonst das
+  winget aus `C:\Program Files\WindowsApps`. Startet winget trotzdem nicht,
+  endet die Aktion mit Exit-Code 9032 („winget ließ sich auf dem Gerät
+  nicht starten“), und die Inventur meldet einen Fehler statt den Stand zu
+  leeren.
 - **Primär-Buttons im Dark-Theme lesbar.** `.btn-primary` hatte feste weiße
   Schrift auf `var(--fg)` — im Dark-Theme hell auf hell. Die Schrift nimmt
   jetzt `var(--bg)`.
