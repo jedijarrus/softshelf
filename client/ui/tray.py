@@ -322,7 +322,10 @@ class KioskTray:
         self._notify_messages_changed()
 
     def _on_message_done(self, oid: int, result: str):
-        """result: acked | closed | timeout | closed_unacked"""
+        """result: acked | closed | timeout | closed_unacked | failed
+
+        failed = Fenster kam nicht hoch und wurde nie eingeblendet. Bleibt
+        bewusst in _shown_messages: kein neuer Versuch in diesem Lauf."""
         if result == "acked":
             self._receipt(oid, "acked")
         elif result == "closed_unacked":

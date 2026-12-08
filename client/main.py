@@ -72,6 +72,52 @@ def _another_instance_running() -> bool:
         return False
 
 
+def _cleanup_runtime_dirs():
+    """Alte Entpack-Ordner (_MEI*) im eigenen runtime-Ordner loeschen.
+
+    Die Tray-EXE entpackt sich seit 2.10.1 nach %LOCALAPPDATA%\\<Slug>\\runtime
+    statt nach %TEMP% — dort hat die Windows-Speicheroptimierung bei tagelang
+    laufenden Trays die nicht geoeffneten Dateien (u. a. pywebviews JS-Bruecke)
+    geloescht. Ordner von abgestuerzten oder hart beendeten Trays raeumt hier
+    niemand sonst weg, also beim Start.
+
+    Ein Ordner gilt als frei, wenn sich seine python3*.dll loeschen laesst —
+    solange ein Tray daraus laeuft, ist sie geladen und gesperrt. Erst dann wird
+    der Rest geloescht. (Umbenennen des Ordners als Probe taugt nicht: das
+    klappt auch mit geladener DLL.) Nur im eigenen runtime-Ordner, nie in %TEMP%.
+    """
+    import glob
+    import shutil
+    import time
+
+    me = getattr(sys, "_MEIPASS", None)
+    if not me:
+        return
+    me = os.path.normcase(os.path.abspath(me))
+    parent = os.path.dirname(me)
+    if os.path.basename(parent).lower() != "runtime":
+        return
+    removed = 0
+    for path in glob.glob(os.path.join(parent, "_MEI*")):
+        path = os.path.normcase(os.path.abspath(path))
+        if path == me or not os.path.isdir(path):
+            continue
+        try:
+            # gerade entpackender zweiter Tray (andere Sitzung): noch keine DLL geladen
+            if time.time() - os.path.getmtime(path) < 600:
+                continue
+            dlls = [d for d in glob.glob(os.path.join(path, "python3*.dll"))
+                    if os.path.basename(d).lower() != "python3.dll"]
+            for d in dlls:
+                os.remove(d)  # PermissionError = in Benutzung → Ordner bleibt
+        except OSError:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed += 1
+    if removed:
+        diag.logger.info("Alte Entpack-Ordner entfernt: %d", removed)
+
+
 def main():
     if _another_instance_running():
         sys.exit(0)
@@ -101,6 +147,10 @@ def main():
     except Exception:
         _ver = "?"
     diag.setup(_slug, _ver)
+    diag.logger.info("Entpack-Ordner: %s", getattr(sys, "_MEIPASS", "-"))
+    threading.Thread(
+        target=_cleanup_runtime_dirs, daemon=True, name="KioskRuntimeCleanup",
+    ).start()
 
     try:
         config = load_config()

@@ -18,6 +18,10 @@ einem Fremd-Thread kann am GIL verklemmen (siehe diag.bring_to_front).
 Mehrere Mitteilungen werden nacheinander gezeigt; kritische ziehen vor.
 Inhalte kommen ueber die JS-Bridge (get_payload) und werden per textContent
 gesetzt — kein HTML aus Serverdaten im Template.
+
+Kommt die JS-Bridge nicht hoch (fit() bleibt aus), wird das Fenster nie
+eingeblendet, sondern still geschlossen — ohne Bridge gaebe es weder Inhalt
+noch ein funktionierendes ×. Kein neuer Versuch: Ergebnis "failed".
 """
 import collections
 import ctypes
@@ -35,6 +39,7 @@ _AUTO_CLOSE_S = {"info": 10, "wichtig": 60, "kritisch": 0}
 _WIDTH = {"info": 360, "wichtig": 380, "kritisch": 480}  # CSS-Pixel
 _MARGIN = 16                                              # Abstand zum Bildschirmrand (CSS-Pixel)
 _OFFSCREEN = -32000
+_BRIDGE_TIMEOUT_S = 10.0                                  # so lange darf das Fenster bis fit() brauchen
 
 _HTML = r"""<!DOCTYPE html>
 <html lang="de">
@@ -135,7 +140,7 @@ html.measuring .body { overflow: visible; }
   <div class="foot" id="foot">
     <div class="hint" id="hint"></div>
     <button class="btn" id="link" style="display:none" onclick="openLink()"></button>
-    <button class="btn primary" id="ok" onclick="done()"></button>
+    <button class="btn primary" id="ok" onclick="done('button')"></button>
   </div>
 </div>
 __TIMER__
@@ -145,10 +150,14 @@ const MODE = '__MODE__';
 const AUTO_MS = __AUTO_MS__;
 let closed = false, started = false, left = AUTO_MS, last = Date.now(), paused = false;
 
-function done() {
+function done(how) {
   if (closed) return;
   closed = true;
-  pywebview.api.close(MODE === 'kritisch' ? 'acked' : 'closed');
+  try {
+    pywebview.api.close(MODE === 'kritisch' ? 'acked' : 'closed', how || '');
+  } catch (e) {
+    closed = false;  // Bridge (noch) nicht da — naechster Klick versucht es erneut
+  }
 }
 function openLink() { pywebview.api.open_link(); }
 
@@ -187,7 +196,7 @@ window.addEventListener('pywebviewready', async () => {
 });
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && MODE !== 'kritisch') done();
+  if (e.key === 'Escape' && MODE !== 'kritisch') done('esc');
 });
 
 if (AUTO_MS > 0) {
@@ -204,7 +213,7 @@ if (AUTO_MS > 0) {
     const now = Date.now();
     left -= now - last; last = now;
     if (bar) bar.style.transform = 'scaleX(' + Math.max(0, left / AUTO_MS) + ')';
-    if (left <= 0) { closed = true; pywebview.api.close('timeout'); }
+    if (left <= 0) { closed = true; pywebview.api.close('timeout', 'timer'); }
   }, 200);
 }
 </script>
@@ -222,7 +231,7 @@ _ICONS = {
                 'stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>'
                 '<line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
 }
-_CLOSE_BTN = ('<button class="close" aria-label="Schließen" onclick="done()">'
+_CLOSE_BTN = ('<button class="close" aria-label="Schließen" onclick="done(\'x\')">'
               '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">'
               '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>')
 
@@ -314,8 +323,14 @@ class MessageApi:
         self._on_shown = on_shown
         self._on_close = on_close
         self._shown = False
+        self._fit_called = False
+        self._last_height = 0
         self.placed = False
         self.handled = False
+
+    @property
+    def msg_id(self):
+        return self._msg.get("id")
 
     def get_payload(self) -> dict:
         m = self._msg
@@ -323,20 +338,37 @@ class MessageApi:
 
     def fit(self, css_height):
         """Vom Fenster nach dem Rendern: Groesse + Position setzen."""
+        self._fit_called = True
+        self._last_height = int(css_height)
+        self._place()
+
+    def _place(self):
         try:
             hwnd = _find_hwnd(self._title)
             if hwnd:
-                _place(hwnd, self._mode, int(css_height))
+                _place(hwnd, self._mode, self._last_height)
                 self.placed = True
         except Exception:
             logger.exception("Mitteilungsfenster: Platzieren fehlgeschlagen")
 
-    def ensure_visible(self):
-        """Sicherheitsnetz: ruft das Fenster fit() nicht auf (JS-Fehler),
-        nach ein paar Sekunden mit Standardhoehe sichtbar machen."""
-        if not self.placed and not self.handled:
-            logger.warning("Mitteilungsfenster: kein fit() — Standardgroesse")
-            self.fit(260 if self._mode == "kritisch" else 200)
+    def check_bridge(self):
+        """Sicherheitsnetz, _BRIDGE_TIMEOUT_S nach dem Erzeugen.
+
+        Ohne fit() ist die JS-Bridge nicht hochgekommen (z. B. fehlende
+        pywebview-Skripte im Entpack-Ordner): Inhalt bleibt unsichtbar, das ×
+        ist wirkungslos. So ein Fenster wird nie eingeblendet, sondern still
+        geschlossen — ohne neuen Versuch. Kam fit(), fand das Fenster aber
+        nicht, wird nur das Platzieren wiederholt."""
+        if self.handled:
+            return
+        if not self._fit_called:
+            logger.warning("Mitteilung %s: Fenster meldet sich nicht (keine JS-Bruecke) — "
+                           "nicht angezeigt, geschlossen", self.msg_id)
+            self.handled = True
+            self._on_close("failed")
+        elif not self.placed:
+            logger.warning("Mitteilung %s: Fenster nicht gefunden — Platzieren wiederholt", self.msg_id)
+            self._place()
 
     def shown(self):
         if not self._shown:
@@ -352,10 +384,14 @@ class MessageApi:
             except Exception:
                 logger.exception("Link konnte nicht geoeffnet werden")
 
-    def close(self, result: str):
+    def close(self, result: str, how: str = ""):
+        """Vom Fenster: result acked|closed|timeout, how x|esc|button|timer."""
         if self.handled:
             return
         self.handled = True
+        how_text = {"x": "Kreuz", "esc": "Esc", "button": "Schaltflaeche", "timer": "Zeitablauf"}
+        logger.info("Mitteilung %s geschlossen: %s (%s)", self.msg_id, result,
+                    how_text.get(str(how), str(how) or "-"))
         self._on_close(result)
 
 
@@ -412,7 +448,7 @@ def _show_next():
                 on_done("closed_unacked" if mode == "kritisch" else "closed")
             return
         _window.events.closed += lambda: _on_window_closed(api, mode, on_done)
-    threading.Timer(6.0, api.ensure_visible).start()
+    threading.Timer(_BRIDGE_TIMEOUT_S, api.check_bridge).start()
 
 
 def _finish(result: str, on_done):
@@ -438,6 +474,7 @@ def _on_window_closed(api: MessageApi, mode: str, on_done):
     if api.handled:
         return
     api.handled = True
+    logger.info("Mitteilung %s geschlossen: Fenster (Taskleiste/Alt+F4)", api.msg_id)
     with _lock:
         _window = None
     if on_done:

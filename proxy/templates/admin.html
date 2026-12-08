@@ -5828,6 +5828,31 @@ body.help-active [data-help]:not(.tab)::after {
 .msg-occ-row { display: grid; grid-template-columns: 1.2fr 1.2fr 90px 90px 90px; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 12px; cursor: pointer; }
 .msg-occ-row:last-child { border-bottom: none; }
 .msg-occ-row:hover, .msg-occ-row.sel { background: var(--bg-hover); }
+.msg-occ.occ-list { max-height: 170px; overflow-y: auto; }
+/* Detail-Modal: scrollt innen, Kopf + Buttons bleiben sichtbar */
+#msg-detail-modal .modal-card { max-height: calc(100vh - 48px); display: flex; flex-direction: column; }
+#msg-detail-modal .modal-body { overflow-y: auto; min-height: 0; flex: 1; }
+#msg-detail-modal .modal-actions { flex-shrink: 0; }
+/* Empfaenger einer Ausgabe */
+.rc-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 18px 0 8px; }
+.rc-bar .msg-preview-label { margin: 0 auto 0 0; }
+.rc-search { width: 190px; height: 28px; font-size: 12px; }
+.msg-switch-btn .rc-n { font-family: var(--mono); font-size: 11px; color: var(--fg-5); margin-left: 4px; font-weight: 400; }
+.msg-switch-btn.active .rc-n { color: var(--fg-3); }
+.rc-list { border: 1px solid var(--border); border-radius: var(--r); max-height: 360px; overflow-y: auto; }
+.rc-row { display: grid; grid-template-columns: 8px minmax(150px, 1.3fr) minmax(110px, 1fr) 104px 104px; gap: 12px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.rc-list.ack .rc-row { grid-template-columns: 8px minmax(140px, 1.3fr) minmax(100px, 1fr) 96px 96px 96px; }
+.rc-row:last-child { border-bottom: none; }
+.rc-row:not(.rc-head):hover { background: var(--bg-hover); }
+.rc-head { position: sticky; top: 0; z-index: 1; background: var(--bg-soft); font-family: var(--mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--fg-5); font-weight: 600; padding-top: 7px; padding-bottom: 7px; }
+.rc-dot { width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--border-strong); }
+.rc-dot.ok { background: var(--green); border-color: var(--green); }
+.rc-dot.warn { background: var(--amber); border-color: var(--amber); }
+.rc-host { color: var(--fg-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-user { color: var(--fg-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-t { font-family: var(--mono); font-size: 11.5px; color: var(--fg-3); white-space: nowrap; }
+.rc-t.na { color: var(--fg-5); }
+.rc-empty { padding: 18px 12px; text-align: center; color: var(--fg-5); font-size: 12px; }
 .msg-warn { border: 1px solid var(--amber-bd); background: var(--amber-bg); color: var(--fg-2); border-radius: var(--r); padding: 8px 12px; font-size: 12px; margin-bottom: 14px; }
 .tg-rule { display: grid; grid-template-columns: 210px 1fr auto; gap: 8px; margin-bottom: 8px; align-items: center; }
 .tg-rule .tg-rule-args { display: flex; gap: 6px; }
@@ -17993,8 +18018,9 @@ async function openMessageDetail(id) {
         <div class="mp-body"><div class="mp-header">${esc(m.header)}</div><div class="mp-title">${esc(m.title)}</div><div class="mp-text">${esc(m.body)}</div></div>
       </div>
       <div class="msg-preview-label">Ausgaben</div>
-      ${occ ? `<div class="msg-occ">${occ}</div>` : '<div class="hint">Noch keine Ausgabe — die erste entsteht zum geplanten Zeitpunkt.</div>'}
-      <div id="msg-occ-detail" style="margin-top:12px"></div>`;
+      ${occ ? `<div class="msg-occ occ-list">${occ}</div>` : '<div class="hint">Noch keine Ausgabe — die erste entsteht zum geplanten Zeitpunkt.</div>'}
+      <div id="msg-occ-detail"></div>`;
+    _rc.ack = m.severity === 'kritisch';
     const acts = [];
     if (m.status !== 'cancelled') {
       acts.push(`<button class="btn btn-ghost btn-sm" style="color:var(--red);margin-right:auto" onclick="confirmCancelMessage(${m.id})">Zurückziehen</button>`);
@@ -18051,21 +18077,76 @@ async function loadOccurrence(oid) {
   document.querySelectorAll('#msg-detail-body .msg-occ-row').forEach(r => r.classList.toggle('sel', r.id === 'msg-occ-' + oid));
   const el = _m('msg-occ-detail');
   if (!el) return;
-  el.innerHTML = '<div class="hint">Lade Quittungen …</div>';
+  el.innerHTML = '<div class="hint" style="margin-top:14px">Lade Empfänger …</div>';
   try {
     const r = await api('GET', `/admin/api/messages/occurrences/${oid}`);
-    const rows = (r.receipts || []).map(x => `
-      <div class="msg-occ-row" style="cursor:default">
-        <div>${esc(x.hostname)}</div><div style="color:var(--fg-5)">${esc(x.win_user || '—')}</div>
-        <div>${x.delivered_at ? 'zugestellt' : '—'}</div>
-        <div title="${esc(x.shown_at ? fmtDt(x.shown_at) : '')}">${x.shown_at ? 'gesehen' : '—'}</div>
-        <div title="${esc(x.acked_at ? fmtDt(x.acked_at) : '')}">${x.acked_at ? 'bestätigt' : ''}</div>
-      </div>`).join('');
-    const missing = r.missing || [];
+    // Zustand je Geraet: ok = gesehen (kritisch: bestaetigt), warn = zugestellt
+    // aber (noch) nicht gesehen/bestaetigt, none = nicht zugestellt
+    const st = x => (_rc.ack ? x.acked_at : x.shown_at) ? 'ok' : (x.delivered_at ? 'warn' : 'none');
+    const rows = (r.receipts || []).map(x => ({...x, st: st(x)}))
+      .concat((r.missing || []).map(h => ({hostname: h, win_user: '', st: 'none'})));
+    const rank = {warn: 0, none: 1, ok: 2};
+    rows.sort((a, b) => rank[a.st] - rank[b.st] || String(a.hostname).localeCompare(String(b.hostname), 'de'));
+    _rc.rows = rows;
+    _rc.filter = 'all';
+    _rc.q = '';
     el.innerHTML = `
-      ${rows ? `<div class="msg-occ">${rows}</div>` : '<div class="hint">Noch an kein Gerät zugestellt.</div>'}
-      ${missing.length ? `<div class="hint" style="margin-top:8px">Noch nicht zugestellt (${missing.length}): <span style="font-family:var(--mono)">${missing.map(esc).join(', ')}</span></div>` : ''}`;
+      <div class="rc-bar">
+        <div class="msg-preview-label">Empfänger</div>
+        <div class="msg-switch" id="rc-chips"></div>
+        <input class="input rc-search" type="search" placeholder="Gerät oder Benutzer …" oninput="_rcSetQ(this.value)">
+      </div>
+      <div class="rc-list${_rc.ack ? ' ack' : ''}" id="rc-list"></div>`;
+    _rcRender();
   } catch (e) { el.innerHTML = ''; }
+}
+
+const _rc = {rows: [], filter: 'all', q: '', ack: false};
+
+function _rcTime(s) {
+  if (!s) return '<span class="rc-t na">—</span>';
+  const d = _utcParse(s);
+  if (isNaN(d)) return '<span class="rc-t na">—</span>';
+  const t = d.toLocaleString('de', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'});
+  return `<span class="rc-t" title="${esc(fmtDt(s))}">${esc(t)}</span>`;
+}
+
+function _rcSetFilter(f) { _rc.filter = f; _rcRender(); }
+function _rcSetQ(q) { _rc.q = (q || '').trim().toLowerCase(); _rcRender(); }
+
+function _rcRender() {
+  const chips = _m('rc-chips'), list = _m('rc-list');
+  if (!chips || !list) return;
+  const n = {all: _rc.rows.length, warn: 0, none: 0, ok: 0};
+  _rc.rows.forEach(x => n[x.st]++);
+  const defs = [
+    ['all', 'Alle'],
+    ['warn', _rc.ack ? 'Nicht bestätigt' : 'Nicht gesehen'],
+    ['none', 'Nicht zugestellt'],
+    ['ok', _rc.ack ? 'Bestätigt' : 'Gesehen'],
+  ];
+  chips.innerHTML = defs.map(([k, label]) =>
+    `<button class="msg-switch-btn${_rc.filter === k ? ' active' : ''}" onclick="_rcSetFilter('${k}')">${label}<span class="rc-n">${n[k]}</span></button>`
+  ).join('');
+  const q = _rc.q;
+  const vis = _rc.rows.filter(x => (_rc.filter === 'all' || x.st === _rc.filter)
+    && (!q || String(x.hostname || '').toLowerCase().includes(q) || String(x.win_user || '').toLowerCase().includes(q)));
+  const stTitle = {
+    ok: _rc.ack ? 'bestätigt' : 'gesehen',
+    warn: _rc.ack ? 'zugestellt, nicht bestätigt' : 'zugestellt, nicht gesehen',
+    none: 'nicht zugestellt',
+  };
+  const head = `<div class="rc-row rc-head"><div></div><div>Gerät</div><div>Benutzer</div><div>Zugestellt</div><div>Gesehen</div>${_rc.ack ? '<div>Bestätigt</div>' : ''}</div>`;
+  const body = vis.map(x => `
+    <div class="rc-row">
+      <span class="rc-dot ${x.st === 'none' ? '' : x.st}" title="${stTitle[x.st]}"></span>
+      <div class="rc-host" title="${esc(x.hostname)}">${esc(x.hostname)}</div>
+      <div class="rc-user">${esc(x.win_user || '—')}</div>
+      <div>${_rcTime(x.delivered_at)}</div>
+      <div>${_rcTime(x.shown_at)}</div>
+      ${_rc.ack ? `<div>${_rcTime(x.acked_at)}</div>` : ''}
+    </div>`).join('');
+  list.innerHTML = head + (body || `<div class="rc-empty">${_rc.rows.length ? 'Keine Treffer.' : 'Noch an kein Gerät zugestellt.'}</div>`);
 }
 
 async function setMessageStatus(id, status) {

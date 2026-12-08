@@ -123,12 +123,18 @@ echo
 
 # 1. Tray-Client bauen
 echo "=== Baue ${PRODUCT_SLUG}.exe ==="
+# --runtime-tmpdir: Entpacken nach %LOCALAPPDATA%\<Slug>\runtime statt %TEMP%.
+# Die Windows-Speicheroptimierung loescht in %TEMP% bei tagelang laufenden
+# Trays die nicht geoeffneten Dateien (u. a. pywebviews JS-Bruecke) — neue
+# Fenster bleiben dann leer und lassen sich nicht schliessen. Der Windows-
+# Bootloader expandiert %VAR%; alte _MEI*-Ordner raeumt main.py beim Start weg.
 xvfb-run -a wine python -m PyInstaller \
     --onefile \
     --windowed \
     --name "${PRODUCT_SLUG}" \
     --distpath dist \
     --workpath "build-${PRODUCT_SLUG}" \
+    --runtime-tmpdir "%LOCALAPPDATA%\\${PRODUCT_SLUG}\\runtime" \
     --hidden-import win32ctypes.core \
     --hidden-import win32api \
     --hidden-import webview \

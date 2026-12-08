@@ -61,8 +61,33 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
   sie vorausgewählt. Bestehende Benutzer behalten ihre Rolle. Hinweis: Damit
   kann jede Person, die in Entra der Softshelf-App zugewiesen ist, sofort
   Mitteilungen an die Geräte schicken.
+- **Empfängerliste einer Mitteilung übersichtlich.** Das Detail-Fenster
+  scrollt innen, Titel und Schaltflächen bleiben sichtbar. Die Empfänger
+  stehen in einer eigenen Liste mit festem Kopf, Filtern (Alle / Nicht
+  gesehen / Nicht zugestellt / Gesehen, bei Kritisch: bestätigt) samt
+  Anzahl, Suche nach Gerät oder Benutzer und Uhrzeiten statt „zugestellt“ /
+  „gesehen“. Nicht gesehene stehen oben; nicht zugestellte Geräte sind
+  eigene Zeilen statt einer Kommaliste.
 
 ### Fixed
+
+- **Tray 2.10.1: leeres Mitteilungsfenster, das sich nicht schließen ließ.**
+  Die Tray-EXE entpackte sich nach `%TEMP%\_MEI…`. Bei Trays, die tagelang
+  liefen, löschte die Windows-Speicheroptimierung dort die nicht geöffneten
+  Dateien, darunter die JS-Brücke von pywebview, die bei jedem neuen Fenster
+  von der Platte gelesen wird. Neue Fenster (Mitteilung, Kiosk, Neustart-
+  Dialog) luden dann ohne Brücke: kein Inhalt, das × ohne Wirkung. Das
+  Sicherheitsnetz blendete das Mitteilungsfenster nach 6 s trotzdem ein.
+  Jetzt:
+  - Die Tray-EXE entpackt sich nach `%LOCALAPPDATA%\<Slug>\runtime`
+    (`--runtime-tmpdir`), das die Speicheroptimierung nicht anfasst. Alte
+    `_MEI*`-Ordner dort löscht der Tray beim Start, sofern kein laufender
+    Tray sie nutzt (Probe: `python3*.dll` lässt sich löschen).
+  - Meldet sich ein Mitteilungsfenster nicht binnen 10 s (keine JS-Brücke),
+    wird es nie eingeblendet, sondern still geschlossen und protokolliert —
+    ohne neuen Versuch.
+  - `tray.log` protokolliert, wie eine Mitteilung geschlossen wurde (Kreuz,
+    Esc, Schaltfläche, Zeitablauf, Fenster) und den Entpack-Ordner beim Start.
 
 - **winget meldete Erfolg, ohne zu laufen.** Stand der App-Alias-Ordner
   eines Benutzers (`C:\Users\<name>\AppData\Local\Microsoft\WindowsApps`)
