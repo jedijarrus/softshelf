@@ -5223,8 +5223,13 @@ async def get_action_log(
     status: str | None = None, pkg_type: str | None = None,
     q: str | None = None,
     limit: int = 50, offset: int = 0,
+    sort: str = "created",
 ) -> list[dict]:
-    """Filterbarer Query OHNE stdout (nur in Detail-Endpoint)."""
+    """Filterbarer Query OHNE stdout (nur in Detail-Endpoint).
+
+    sort: 'created' = neueste Aktion zuerst (id), 'activity' = zuletzt
+    veraenderte zuerst (abgeschlossen, sonst gestartet, sonst erstellt).
+    """
     clauses: list[str] = []
     params: list = []
     if agent_id:
@@ -5240,17 +5245,19 @@ async def get_action_log(
         clauses.append("(al.hostname LIKE ? OR a.logged_in_user LIKE ? OR al.display_name LIKE ?)")
         params.extend([like, like, like])
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    order = "last_activity_at DESC, al.id DESC" if sort == "activity" else "al.id DESC"
     params += [limit, offset]
     async with _db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             f"SELECT al.id, al.agent_id, al.hostname, al.package_name, al.display_name, "
             f"al.pkg_type, al.action, al.status, al.exit_code, al.error_summary, "
-            f"al.created_at, al.completed_at, al.error_acked_at, al.triggered_by, "
-            f"al.workflow_run_id, a.logged_in_user "
+            f"al.created_at, al.claimed_at, al.completed_at, al.error_acked_at, al.triggered_by, "
+            f"al.workflow_run_id, a.logged_in_user, "
+            f"COALESCE(al.completed_at, al.claimed_at, al.created_at) AS last_activity_at "
             f"FROM action_log al LEFT JOIN agents a ON a.agent_id = al.agent_id "
             f"{where} "
-            f"ORDER BY al.id DESC LIMIT ? OFFSET ?",
+            f"ORDER BY {order} LIMIT ? OFFSET ?",
             params,
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]

@@ -3610,11 +3610,12 @@ async def get_action_log_list(
     q: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    sort: str = Query(default="created", pattern="^(created|activity)$"),
 ):
     return await database.get_action_log(
         agent_id=agent_id, package_name=package_name,
         status=status, pkg_type=pkg_type, q=q,
-        limit=limit, offset=offset,
+        limit=limit, offset=offset, sort=sort,
     )
 
 

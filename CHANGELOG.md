@@ -24,6 +24,12 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Changed
 
+- **Aktionen nach letzter Aktivität sortierbar.** Neue Auswahl im
+  Aktionen-Tab: „Letzte Aktivität“ (Standard) zeigt zuletzt veränderte
+  Aktionen oben (abgeschlossen, sonst gestartet, sonst erstellt), „Neueste
+  zuerst“ sortiert wie bisher nach Erstellung. Die Zeitspalte folgt der
+  Sortierung, der Tooltip zeigt Erstellt/Gestartet/Abgeschlossen. Die Wahl
+  bleibt im Browser gespeichert. API: `GET /admin/api/action-log?sort=activity|created`.
 - **„Alle updaten“ im Agent-Detail nutzt dieselbe Liste wie die
   Startseite** (`database.get_pending_updates`) statt der Software-Liste aus
   dem RMM: Zahl im Panel und eingereihte Updates stimmen überein. Eigene

@@ -6558,6 +6558,10 @@ body.help-active [data-help]:not(.tab)::after {
         <option value="custom">Eigenes Paket</option>
         <option value="plugin">Plugin</option>
       </select>
+      <select id="al-sort" class="input input-sm" onchange="alSetSort(this.value)" style="width:160px" title="Sortierung">
+        <option value="activity">Letzte Aktivität</option>
+        <option value="created">Neueste zuerst</option>
+      </select>
       <div class="input-search" style="max-width:200px">
         <input class="input input-sm" type="search" id="al-filter-agent" placeholder="Suche: Hostname, User, Paket..." oninput="alFilterDebounce()">
       </div>
@@ -16667,6 +16671,7 @@ async function loadActionLog(reset) {
   if (st) params.set('status', st);
   if (tp) params.set('pkg_type', tp);
   if (ag) params.set('q', ag);
+  params.set('sort', _alSort());
   params.set('limit', AL_PAGE_SIZE);
   params.set('offset', alPage * AL_PAGE_SIZE);
   const seq = ++_alLoadSeq;
@@ -16677,6 +16682,28 @@ async function loadActionLog(reset) {
   } catch (e) { /* api() already toasts */ }
 }
 let _alLoadSeq = 0;
+
+// Sortierung des Aktionen-Tabs: 'activity' (Default) = zuletzt veraenderte
+// zuerst, 'created' = neueste Aktion zuerst. Auswahl bleibt im Browser.
+function _alSort() {
+  const v = localStorage.getItem('sf_al_sort');
+  return v === 'created' ? 'created' : 'activity';
+}
+function alSetSort(v) {
+  localStorage.setItem('sf_al_sort', v === 'created' ? 'created' : 'activity');
+  loadActionLog(true);
+}
+(function () {
+  const sel = document.getElementById('al-sort');
+  if (sel) sel.value = _alSort();
+})();
+
+function _alTimeTitle(e) {
+  const parts = ['Erstellt: ' + fmtDt(e.created_at)];
+  if (e.claimed_at) parts.push('Gestartet: ' + fmtDt(e.claimed_at));
+  if (e.completed_at) parts.push('Abgeschlossen: ' + fmtDt(e.completed_at));
+  return parts.join('\n');
+}
 
 function renderActionLog(entries) {
   const el = document.getElementById('action-log-list');
@@ -16691,10 +16718,12 @@ function renderActionLog(entries) {
 
   const head = `<div class="al-row al-head">
     <span>Status</span><span>Agent</span><span>User</span><span>Paket</span><span>Typ</span>
-    <span>Aktion</span><span>Zeitpunkt</span><span>Dauer</span><span></span>
+    <span>Aktion</span><span>${_alSort() === 'activity' ? 'Letzte Aktivität' : 'Zeitpunkt'}</span><span>Dauer</span><span></span>
   </div>`;
+  const byActivity = _alSort() === 'activity';
 
   const rows = entries.map(e => {
+    const shownAt = byActivity ? (e.last_activity_at || e.created_at) : e.created_at;
     const dur = _alDuration(e.created_at, e.completed_at);
     let retryBtn = '';
     if (e.status === 'error') {
@@ -16718,7 +16747,7 @@ function renderActionLog(entries) {
       <span class="al-cell-text" title="${esc(e.display_name)}">${esc(e.display_name)}</span>
       <span><span class="pkg-type-pill ${esc(ptVisual)}" title="${esc(e.pkg_type)}">${esc(ptLabel)}</span></span>
       <span><span class="al-action-tag" title="${esc(e.action)}">${esc(actLabel)}</span></span>
-      <span class="al-cell-text" title="${esc(fmtDt(e.created_at))}">${esc(relTime(e.created_at))}</span>
+      <span class="al-cell-text" title="${esc(_alTimeTitle(e))}">${esc(relTime(shownAt))}</span>
       <span class="al-cell-text">${esc(dur)}</span>
       <span>${retryBtn}</span>
     </div>`;
