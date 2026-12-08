@@ -6,8 +6,9 @@ Vier Endpoints:
 - POST /api/v1/workflows/{id}/start    → Run starten, fire-and-forget
 - GET  /api/v1/workflows/active-run    → Progress des laufenden Runs
 
-Sicherheit: Machine-Token-Auth. Start validiert Zuweisung + kiosk_enabled +
-kein paralleler Run. created_by = "kiosk:<logged_in_user>" fuer Audit-Trail.
+Sicherheit: Machine-Token-Auth. Kiosk-Workflows sind global (jedes Geraet
+sieht alle mit kiosk_enabled=1). Start validiert kiosk_enabled + kein
+paralleler Run. created_by = "kiosk:<logged_in_user>" fuer Audit-Trail.
 """
 from __future__ import annotations
 
@@ -123,7 +124,7 @@ def _kiosk_text(wf: dict) -> str:
 @router.get("/workflows", response_model=list[WorkflowSummary])
 async def list_kiosk_workflows(token: dict = Depends(verify_machine_token)):
     """Workflows die fuer den anfragenden Agent im Kiosk verfuegbar sind.
-    Schnittmenge aus agent_workflows-Zuweisung und workflows.kiosk_enabled=1."""
+    Global: alle Workflows mit kiosk_enabled=1 (keine Agent-Zuweisung)."""
     agent_id = token["agent_id"]
     rows = await database.list_kiosk_workflows_for_agent(agent_id)
     result: list[WorkflowSummary] = []
@@ -149,7 +150,7 @@ async def start_kiosk_workflow(
 ):
     """Startet einen Workflow-Run fuer den anfragenden Agent.
 
-    Validate: workflow zugewiesen + kiosk_enabled + kein aktiver Run.
+    Validate: kiosk_enabled + kein aktiver Run.
     Audit: created_by = 'kiosk:<logged_in_user>'.
     """
     agent_id = token["agent_id"]
@@ -159,7 +160,7 @@ async def start_kiosk_workflow(
     if not visible:
         raise HTTPException(
             status_code=403,
-            detail="Workflow nicht freigegeben oder nicht zugewiesen.",
+            detail="Workflow ist im Kiosk nicht freigegeben.",
         )
 
     agent = await database.get_agent(agent_id)

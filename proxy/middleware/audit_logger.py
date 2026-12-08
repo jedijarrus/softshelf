@@ -11,6 +11,7 @@ sinnlos und vernebelt die echten Audit-Events. State-Changes
 """
 import asyncio
 import logging
+import re
 import time
 from fastapi import Request
 
@@ -35,6 +36,18 @@ _AUDIT_SKIP_PREFIX: tuple[str, ...] = (
 )
 
 
+# Pfadsegmente, die Geheimnisse sind (Einladungs-Token, job_id als einzige
+# Auth von /api/v1/callback und /api/v1/script): nur gekuerzt ins Log — das
+# Audit-Log ist fuer viewer/read-Token lesbar.
+_SECRET_SEGMENT_RE = re.compile(
+    r"^(/invite/|/api/v1/callback/|/api/v1/script/)([^/]{7,})"
+)
+
+
+def mask_path(path: str) -> str:
+    return _SECRET_SEGMENT_RE.sub(lambda m: m.group(1) + m.group(2)[:6] + "...", path)
+
+
 def _should_audit(method: str, path: str, status: int) -> bool:
     # State-Changes immer auditen.
     if method in ("POST", "PATCH", "PUT", "DELETE"):
@@ -47,10 +60,11 @@ def _should_audit(method: str, path: str, status: int) -> bool:
     return True
 
 
-async def _log_safe(method: str, path: str, ip: str, status: int, duration_ms: int):
+async def _log_safe(method: str, path: str, ip: str, status: int, duration_ms: int,
+                    actor: str | None = None):
     try:
         import database
-        await database.log_request(method, path, ip, status, duration_ms)
+        await database.log_request(method, path, ip, status, duration_ms, actor=actor)
     except Exception as e:
         logger.warning("Audit-Log-Schreiben fehlgeschlagen: %s", e)
 
@@ -61,12 +75,19 @@ async def audit_log_middleware(request: Request, call_next):
     duration = round((time.time() - start) * 1000)
 
     method = request.method
-    path = request.url.path
-    client_ip = request.client.host if request.client else "unknown"
+    path = mask_path(request.url.path)
+    # Aufgeloeste Client-IP (XFF nur von Trusted-Proxies) statt der IP des
+    # Reverse-Proxys; der handelnde Admin kommt aus _require_admin.
+    try:
+        from middleware.rate_limit import client_ip as _cip
+        client_ip = _cip(request)
+    except Exception:
+        client_ip = request.client.host if request.client else "unknown"
+    actor = getattr(request.state, "admin_actor", None)
     status = response.status_code
 
     if _should_audit(method, path, status):
-        t = asyncio.create_task(_log_safe(method, path, client_ip, status, duration))
+        t = asyncio.create_task(_log_safe(method, path, client_ip, status, duration, actor))
         _bg_tasks.add(t)
         t.add_done_callback(_bg_tasks.discard)
     # stdout-Log bleibt fuer Debugging immer

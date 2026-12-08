@@ -81,6 +81,15 @@ def get_settings() -> BootstrapSettings:
     return BootstrapSettings()
 
 
+def build_auth_token() -> str:
+    """X-Build-Auth fuer den Builder. Eigenes BUILD_SHARED_SECRET, falls
+    gesetzt (muss dann auch beim Builder ankommen), sonst SECRET_KEY."""
+    import hashlib
+    import os
+    secret = os.environ.get("BUILD_SHARED_SECRET") or get_settings().secret_key
+    return hashlib.sha256(f"softshelf-build:{secret}".encode("utf-8")).hexdigest()
+
+
 def azure_sso_active() -> bool:
     """
     SSO aktiv ⇔ Entra Tenant-ID + Client-ID gesetzt (per ENV/.env).
@@ -150,7 +159,7 @@ RUNTIME_KEYS: dict[str, dict] = {
     },
     "log_retention_days": {
         "label": "Log-Aufbewahrung (Tage)",
-        "help": "Audit + Install-Log Einträge älter als N Tage werden beim Start gelöscht.",
+        "help": "Audit-, Install- und Aktions-Log Einträge älter als N Tage werden gelöscht (beim Start und nachts).",
         "type": "int",
         "secret": False,
         "required": False,
@@ -195,7 +204,7 @@ RUNTIME_KEYS: dict[str, dict] = {
             "zeigen wo der Setup-Installer heruntergeladen werden kann. "
             "Leer lassen um den Button zu verstecken."
         ),
-        "type": "string",
+        "type": "url",
         "secret": False,
         "required": False,
         "default": "",

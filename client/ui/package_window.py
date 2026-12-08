@@ -1823,9 +1823,13 @@ function escHtml(s) {{
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }}
 
+// Fuer Werte in onclick="f('...')": erst JS-escapen, dann HTML-escapen —
+// der HTML-Parser dekodiert Entities (&#39; → ') bevor das JS laeuft, ohne
+// &→&amp; koennte ein Wert den JS-String aufbrechen.
 function escAttr(s) {{
   if (!s) return '';
-  return s.replace(/\\\\/g,'\\\\\\\\').replace(/'/g,"\\\\'").replace(/"/g,'&quot;');
+  return String(s).replace(/\\\\/g,'\\\\\\\\').replace(/'/g,"\\\\'")
+    .replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }}
 
 // ─── Workflows (Tab Aktionen) ───
@@ -1873,8 +1877,8 @@ function renderWfCard(wf) {{
   const stepInfo = totalSteps + ' Schritt' + (totalSteps !== 1 ? 'e' : '');
   let body = '';
   if (running) {{
-    const cur = activeRun.current_step || 0;
-    const total = activeRun.total_steps || totalSteps || 1;
+    const cur = Number(activeRun.current_step) || 0;
+    const total = Number(activeRun.total_steps) || totalSteps || 1;
     const pct = Math.min(100, Math.round((cur / total) * 100));
     body = `
       <div class="wf-running-line">
@@ -1894,7 +1898,7 @@ function renderWfCard(wf) {{
           ${{wf.description ? `<div class="wf-card-desc">${{escHtml(wf.description)}}</div>` : ''}}
           <div class="wf-card-steps">${{escHtml(stepInfo)}}</div>
         </div>
-        <button class="wf-btn" ${{btnDisabled ? 'disabled' : ''}} onclick="openWfConfirm(${{wf.id}})">${{btnLabel}}</button>
+        <button class="wf-btn" ${{btnDisabled ? 'disabled' : ''}} onclick="openWfConfirm(${{Number(wf.id)}})">${{btnLabel}}</button>
       </div>
       ${{body}}
     </div>
@@ -2180,10 +2184,18 @@ class PackageApi:
         logger.warning("JS: %s", str(msg)[:500])
 
     def get_reinstall_url(self) -> str:
-        """Optional reinstall URL aus Client-Config (default leer)."""
+        """Optional reinstall URL aus Client-Config (default leer).
+
+        Nur https://-Links: das Fenster oeffnet die URL ueber die Shell, ein
+        anderes Schema (file://, search-ms:, …) koennte Programme starten."""
         try:
+            from urllib.parse import urlparse
             cfg = self._api.get_client_config()
-            return cfg.get("reinstall_url", "") or ""
+            url = str(cfg.get("reinstall_url", "") or "").strip()
+            p = urlparse(url)
+            if p.scheme.lower() != "https" or not p.netloc:
+                return ""
+            return url
         except Exception:
             return ""
 
@@ -2261,7 +2273,8 @@ def show_main_window(api_client: KioskApiClient, app_name: str = "Softshelf"):
             resizable=True,
             text_select=False,
         )
-        _main_window.events.closed += _on_main_closed
+        win = _main_window
+        _main_window.events.closed += lambda: _on_main_closed(win)
         _main_window.events.shown += _on_main_shown
 
 
@@ -2273,11 +2286,14 @@ def _on_main_shown(window):
     logger.info("Fenster angezeigt (hwnd=%s)", hex(hwnd) if hwnd else "?")
 
 
-def _on_main_closed():
+def _on_main_closed(win=None):
     global _main_window
     logger.info("Fenster geschlossen")
     with _window_lock:
-        _main_window = None
+        # Nur die eigene Referenz loeschen — der Handler eines alten, schon
+        # ersetzten Fensters laeuft verzoegert in einem eigenen Thread.
+        if win is None or _main_window is win:
+            _main_window = None
 
 
 def set_online_state(online: bool):

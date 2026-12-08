@@ -247,15 +247,20 @@ def latest_version(versions: list[str]) -> str | None:
 def _version_key(version: str) -> tuple:
     """Best-effort semver-Sort-Key. Vergleicht Versions-Strings nach
     semantischen Regeln: numerische Komponenten werden numerisch verglichen,
-    nicht lex (so dass "100.0" > "99.0.1" gilt). Reine Strings sortieren
-    nach allen numerischen Komponenten."""
+    nicht lex (so dass "100.0" > "99.0.1" gilt).
+    - Vorabversion ("2.0.0-beta", "3.1rc1") sortiert VOR der Release-Version
+      ("2.0.0"); Build-Metadaten ("+abc") zaehlen wie keine Endung.
+    - Nicht-numerische Segmente ("Unknown", "latest") sortieren unter jede
+      Zahl — sonst gewinnt ein Platzhalter gegen jede echte Version."""
     parts = []
     for segment in (version or "").split("."):
         m = _VERSION_PART_RE.match(segment)
         if m:
-            parts.append((0, int(m.group(1)), m.group(2)))
+            suffix = m.group(2)
+            release = 1 if (not suffix or suffix.startswith("+")) else 0
+            parts.append((1, int(m.group(1)), release, suffix))
         else:
-            parts.append((1, 0, segment))
+            parts.append((0, 0, 0, segment))
     return tuple(parts)
 
 

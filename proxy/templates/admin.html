@@ -10061,7 +10061,10 @@ function exportCsv(filename, columns, rows) {
   // columns: [{key, label}] — key kann Funktion sein fuer computed values
   const csvEscape = (v) => {
     if (v == null) return '';
-    const s = String(v);
+    let s = String(v);
+    // Excel wertet = + - @ am Zellanfang als Formel: Hostnamen/Benutzer
+    // kommen von Geraeten, deshalb als Text erzwingen.
+    if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
     if (/[",\n;]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
   };
@@ -13866,7 +13869,8 @@ function renderAudit() {
   if (filter) {
     rows = rows.filter(r =>
       (r.path||'').toLowerCase().includes(filter) ||
-      (r.client_ip||'').toLowerCase().includes(filter)
+      (r.client_ip||'').toLowerCase().includes(filter) ||
+      (r.actor||'').toLowerCase().includes(filter)
     );
   }
   if (!rows.length) {
@@ -13880,6 +13884,7 @@ function renderAudit() {
       <th>Pfad</th>
       <th style="width:70px">Status</th>
       <th style="width:130px">Client</th>
+      <th style="width:150px">Benutzer</th>
       <th style="width:80px;text-align:right">Dauer</th>
     </tr></thead>
     <tbody>
@@ -13889,6 +13894,7 @@ function renderAudit() {
       <td><span class="audit-path">${esc(r.path||'')}</span></td>
       <td><span class="audit-status ${statusClass(r.status||0)}">${esc(String(r.status||''))}</span></td>
       <td><span class="cell-mono">${esc(r.client_ip||'')}</span></td>
+      <td><span class="cell-mono">${esc(r.actor||'')}</span></td>
       <td><span class="audit-dur">${esc(String(r.duration_ms||0))}<span class="ms">ms</span></span></td>
     </tr>`).join('')}
     </tbody>
@@ -17238,11 +17244,11 @@ function renderWfSteps() {
     let payloadFields = '';
     if (s.type === 'install') {
       const opts = Object.entries(store).filter(([,p]) => p.type !== 'custom' || p.filename).map(([key,p]) =>
-        '<option value="' + esc(key) + '"' + (key === (s.payload||{}).package_name ? ' selected' : '') + '>' + esc(p.display_name) + ' (' + p.type + ')</option>'
+        '<option value="' + esc(key) + '"' + (key === (s.payload||{}).package_name ? ' selected' : '') + '>' + esc(p.display_name) + ' (' + esc(p.type) + ')</option>'
       ).join('');
       payloadFields = '<select class="input" data-wf="package" style="font-size:12px" onchange="_wfSteps[' + i + '].payload.package_name=this.value"><option value="">\u2014 Paket wählen \u2014</option>' + opts + '</select>';
     } else if (s.type === 'script') {
-      const tmo = (s.payload && s.payload.timeout) || 120;
+      const tmo = Number((s.payload && s.payload.timeout) || 120) || 120;
       payloadFields =
         '<div class="script-editor-wrap">' +
           '<div class="script-editor-toolbar">' +
@@ -17265,9 +17271,9 @@ function renderWfSteps() {
     } else if (s.type === 'reboot') {
       const p = s.payload || {};
       payloadFields = '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-        '<div class="field" style="flex:1;min-width:120px"><label style="font-size:11px">Countdown (s)</label><input class="input" type="number" value="' + (p.countdown||300) + '" min="60" max="86400" style="font-size:12px" oninput="_wfSteps[' + i + '].payload.countdown=+this.value"></div>' +
-        '<div class="field" style="flex:1;min-width:120px"><label style="font-size:11px">Max Verschieben</label><input class="input" type="number" value="' + (p.max_deferrals||3) + '" min="0" max="10" style="font-size:12px" oninput="_wfSteps[' + i + '].payload.max_deferrals=+this.value"></div>' +
-        '<div class="field" style="flex:1;min-width:120px"><label style="font-size:11px">Force nach (h)</label><input class="input" type="number" value="' + (p.force_after_hours||8) + '" min="1" max="72" style="font-size:12px" oninput="_wfSteps[' + i + '].payload.force_after_hours=+this.value"></div>' +
+        '<div class="field" style="flex:1;min-width:120px"><label style="font-size:11px">Countdown (s)</label><input class="input" type="number" value="' + (Number(p.countdown)||300) + '" min="60" max="86400" style="font-size:12px" oninput="_wfSteps[' + i + '].payload.countdown=+this.value"></div>' +
+        '<div class="field" style="flex:1;min-width:120px"><label style="font-size:11px">Max Verschieben</label><input class="input" type="number" value="' + (Number(p.max_deferrals ?? 3)||0) + '" min="0" max="10" style="font-size:12px" oninput="_wfSteps[' + i + '].payload.max_deferrals=+this.value"></div>' +
+        '<div class="field" style="flex:1;min-width:120px"><label style="font-size:11px">Force nach (h)</label><input class="input" type="number" value="' + (Number(p.force_after_hours)||8) + '" min="1" max="72" style="font-size:12px" oninput="_wfSteps[' + i + '].payload.force_after_hours=+this.value"></div>' +
       '</div>' +
       '<div class="field" style="margin-top:6px"><label style="font-size:11px">Meldung</label><input class="input" style="font-size:12px" value="' + esc(p.message||'') + '" oninput="_wfSteps[' + i + '].payload.message=this.value" placeholder="Neustart erforderlich\u2026"></div>';
     }
@@ -17509,7 +17515,8 @@ const _QUEUE_ACTION_LABEL = { install: 'Installation', upgrade: 'Update', uninst
   downgrade: 'Downgrade', reinstall: 'Reinstall', run: 'Skript', client_update: 'Client-Update' };
 const _QUEUE_REASON_LABEL = { agent_offline: 'Agent offline', agent_unknown: 'Agent in Tactical unbekannt',
   rmm_unreachable: 'Tactical nicht erreichbar', delivery_failed: 'Zustellung wird wiederholt',
-  dispatch_error: 'Zustellung wird wiederholt', client_build_missing: 'Client-Build fehlt' };
+  dispatch_error: 'Zustellung wird wiederholt', client_build_missing: 'Client-Build fehlt',
+  restart: 'Nach Server-Neustart erneut eingereiht' };
 
 function _queueTrigger(t, runId) {
   if (runId) return 'Workflow #' + runId;

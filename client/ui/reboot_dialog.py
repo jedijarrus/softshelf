@@ -264,6 +264,9 @@ html, body {{
 
 const TOTAL = {total_seconds};
 let remaining = TOTAL;
+// Wanduhr statt Tick-Zaehlen: WebView2 drosselt Timer in minimierten oder
+// verdeckten Fenstern, ein reines remaining-- liefe dann langsamer.
+const END_AT = Date.now() + TOTAL * 1000;
 let interval = null;
 
 function updateDisplay() {{
@@ -283,7 +286,7 @@ function updateDisplay() {{
 }}
 
 function tick() {{
-  remaining--;
+  remaining = Math.max(0, Math.round((END_AT - Date.now()) / 1000));
   if (remaining <= 0) {{
     remaining = 0;
     updateDisplay();
@@ -420,14 +423,19 @@ def show_reboot_dialog(
             on_top=True,
             text_select=False,
         )
-        _reboot_window.events.closed += lambda: _on_reboot_closed(js_api)
+        win = _reboot_window
+        _reboot_window.events.closed += lambda: _on_reboot_closed(js_api, win)
 
 
-def _on_reboot_closed(js_api: RebootApi):
+def _on_reboot_closed(js_api: RebootApi, win=None):
     """Handle window closed via X button - treat as closed, notify caller."""
     global _reboot_window
     with _reboot_lock:
-        _reboot_window = None
+        # Nur die eigene Referenz loeschen: der closed-Handler eines ersetzten
+        # alten Fensters laeuft spaeter in einem eigenen Thread und darf das
+        # neue Fenster nicht "vergessen" (sonst nicht mehr zerstoerbar).
+        if win is None or _reboot_window is win:
+            _reboot_window = None
     if not js_api._handled:
         js_api._handled = True
         js_api._on_done("closed")

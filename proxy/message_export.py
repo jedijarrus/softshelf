@@ -56,6 +56,14 @@ def _header_row(ws, row: int, labels: list[str]):
         c.fill = _HEAD_FILL
 
 
+def _as_text(cell, value):
+    """openpyxl macht aus jedem String mit fuehrendem '=' eine Formel.
+    Hostname, Benutzername und Titel kommen von Geraeten bzw. Benutzern —
+    immer als Text ablegen, nie als Formel."""
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
+
+
 def _widths(ws, widths: list[int]):
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
@@ -78,6 +86,7 @@ def build_workbook(meta: list[tuple[str, object]], occurrences: list[dict],
         k.font = _KEY_FONT
         k.alignment = Alignment(vertical="top")
         c = ws.cell(row=r, column=2, value=value)
+        _as_text(c, value)
         # Wert ueber B:G, damit laengere Texte nicht die Tabellenspalten aufblaehen.
         # Excel passt die Hoehe verbundener Zellen nicht selbst an -> grob schaetzen.
         ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=7)
@@ -125,6 +134,7 @@ def build_workbook(meta: list[tuple[str, object]], occurrences: list[dict],
         vals.append(row["tray"])
         for col, v in enumerate(vals, 1):
             c = ws2.cell(row=i, column=col, value=v)
+            _as_text(c, v)
             if isinstance(v, datetime):
                 c.number_format = DATE_FMT
     ws2.freeze_panes = "A2"

@@ -199,6 +199,92 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
   Install, Upgrade, Downgrade und Uninstall (auch Ad-hoc aus dem
   Agent-Detail) nutzen jetzt `run_as_user`, wie in der Hilfe beschrieben.
 
+- **Proxy-Neustart bricht keine laufenden Installationen mehr ab.** Bisher
+  wurden beim Start alle offenen Aktionen auf Fehler gesetzt und alle
+  Skripte gelöscht; die nächste Installation lief dann parallel (1618).
+  Jetzt bleiben laufende Aktionen beim Watchdog, nie zugestellte gehen
+  zurück in die Warteschlange (Grund „Neustart“), Skripte werden erst nach
+  4 Stunden gelöscht. Workflows stellen einen laufenden Schritt nach dem
+  Neustart oder beim Fortsetzen nicht erneut zu, ein wartender Neustart-
+  Schritt behält Verschiebungen und Dialog.
+- **Neustart-Schritt:** Der Callback nach dem Neustart prüft die Boot-Zeit
+  (Ab-/Anmelden zählt nicht mehr als Neustart), `retry:N` behält den
+  Zähler, „Jetzt neu starten“/„Verschieben“ wirken nur auf Neustart-
+  Schritte, `max_deferrals = 0` gilt, der Countdown läuft nach Uhrzeit
+  statt nach Timer-Ticks.
+- **Rollouts:** Ein abgebrochener Rollout startet nicht mehr automatisch
+  mit derselben Zielversion neu. Das Fehler-Gate für die nächste Phase
+  zählt Rechner, deren letzte Aktion für dieses Paket seit Rollout-Start
+  fehlschlug (statt der letzten beliebigen Aktion des Rechners).
+- **Warteschlange/Watchdog:** Retry-Einträge bekommen Lane und Priorität
+  (hingen sonst bis zu 7 Tage auf „eingereiht“). Der Watchdog wartet bei
+  eigenen Paketen mindestens deren Install-/Uninstall-Timeout, greift auch
+  bei pausierten Workflows (außer beim wartenden Neustart), das nächtliche
+  Aufräumen misst ab Claim statt ab Erstellung. Workflow-Schritte, deren
+  Aktion schon zu einem anderen Run gehört, schlagen sofort fehl statt bis
+  zur Deadline zu hängen. 502/503/429 von Tactical beim Agent-Check →
+  Warteschlange statt Fehler.
+- **Ergebnis-Auswertung:** winget „No package found“ bei Install gilt als
+  Fehler. Eigene Pakete mit 1603 und „Post-Verify: OK“ gelten nur als
+  Erfolg, wenn die gefundene Version der Paketversion entspricht.
+  `ReadTimeout` beim per-user-Retry gilt als laufend statt als Fehler.
+  Uninstall-Post-Check: Apostroph und `-like`-Sonderzeichen nicht mehr
+  doppelt escaped.
+- **Versionsvergleich:** Release > Pre-Release, Zahl > Text
+  (`winget_catalog._version_key`).
+- **choco-Scan** überschreibt den winget-Scanstatus nicht mehr mit „ok“.
+- **`log_retention_days`** gilt jetzt auch für das Aktionen-Log (Standard
+  90 Tage statt fest 30).
+- **Health-Check „Build“** schickt die Builder-Auth mit (war immer 403).
+- **Tray/Setup:** Fenster-Referenzen werden beim Schließen nur gelöscht,
+  wenn es das eigene Fenster ist. Setup beendet vor dem Update nur
+  Tray-Instanzen in Session 0, die Trays angemeldeter Benutzer bleiben;
+  Kopieren über eine laufende EXE wird abgefangen.
+
+### Security
+
+- **Kein SYSTEM-Code mehr aus Benutzer-beschreibbaren Pfaden.** Skripte,
+  Installer, Programmordner, Workflow-Skripte und Tray-Setup laufen unter
+  SYSTEM in einem eigenen Auftragsordner (`sf-job-<guid>`, ACL nur SYSTEM
+  und Administratoren); Setup und Skripte rufen Systemprogramme mit
+  absolutem Pfad auf. Das Bootstrap prüft die SHA-256-Summe des geladenen
+  Skripts, bevor es läuft.
+- **PowerShell-Quoting:** Skripte werden mit UTF-8-BOM geschrieben,
+  `_ps_quote` verdoppelt auch typografische Apostrophe, gekürzt wird vor
+  dem Escapen.
+- **Rollen:** Workflows (enthalten SYSTEM-Skripte) nur noch für admin,
+  Step-Payload wird serverseitig je Typ validiert, Werte im Editor
+  escaped. Operator-Ausnahmen werden gegen die Routen-Vorlage geprüft statt
+  gegen das Pfadende. Paketdateien herunterladen nur noch admin.
+- **Einladungs-Links** sieht nur ein Admin in der Browser-Session.
+  Einladungs-Token und `job_id` (Callback/Skript) stehen im Audit-Log nur
+  gekürzt, `job_id` kommt in keiner Admin-API-Antwort mehr vor.
+- **Kiosk-Guard** prüft auch per API ausgeblendete Pakete und gestaffelte
+  Rollouts (kein Vorziehen von Updates).
+- **Uninstall-Fallback (ARP)** trifft nur noch den Programmnamen plus
+  Versions-/Architektur-Zusatz („Zoom“ nicht mehr „Zoom Rooms“).
+- **Abhängigkeiten:** FastAPI 0.116.1 / Starlette 0.47.2, python-multipart
+  0.0.20, Jinja2 3.1.6, cryptography 44.0.1. Body-Limit ohne Anmeldung
+  (2 MB, Callback 8 MB), Agent-Ausgabe auf 512 KB gekürzt.
+- **SSO:** JWKS-Abruf im Thread, Neuladen bei unbekannter Key-ID höchstens
+  alle 5 Minuten, Rate-Limit auf die Token-Prüfung.
+- **Login/Sessions:** gleiche Laufzeit bei unbekanntem Benutzer;
+  Passwort-Reset beendet die übrigen Sessions des Benutzers. Widerrufene
+  Machine-Tokens bleiben nach Löschen und Neuregistrierung ungültig.
+- **Audit-Log** mit handelndem Benutzer (Spalte und Filter) und echter
+  Client-IP hinter dem Reverse-Proxy; Landing-Seiten und Rate-Limiter
+  werten `X-Forwarded-For` gleich aus.
+- **Header:** `nosniff`, `frame-ancestors 'self'`, `Referrer-Policy`;
+  `/openapi.json` abgeschaltet.
+- **Exporte:** Formel-Injection in XLSX und CSV verhindert.
+- **Tray:** Benutzername aus dem Prozess-Token statt `%USERNAME%`,
+  Neuinstallations-Link nur `https://`, `escAttr` escaped `&`.
+- **winget/choco unter SYSTEM** zuerst aus festen Installationspfaden statt
+  aus dem `PATH`.
+- **Builder:** eigenes `BUILD_SHARED_SECRET` möglich (Fallback
+  `SECRET_KEY`); `.dockerignore` im Repo-Root hält `.env` und Daten aus
+  dem Build-Kontext.
+
 ## [2.11.0] – 2026-10-26
 
 Rolle „Mitteilungen“, Excel-Export und Komfort im Mitteilungs-Editor. Nur

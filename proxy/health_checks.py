@@ -581,7 +581,9 @@ async def probe_build() -> dict:
     t0 = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=120) as c:
-            r = await c.post(f"{base}/selftest")
+            from config import build_auth_token
+            r = await c.post(f"{base}/selftest",
+                             headers={"X-Build-Auth": build_auth_token()})
         ms = _ms_since(t0)
         if r.status_code == 404:
             # Fallback: keine selftest-Endpoint, nur /health.

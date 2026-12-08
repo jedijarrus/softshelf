@@ -56,34 +56,38 @@ function Ensure-VCLibsInPath {
     $env:PATH = "$env:PATH;$($vcDir.FullName)"
 }
 function Find-WingetExe {
-    # App-Alias (...\AppData\Local\Microsoft\WindowsApps\winget.exe) nur aus dem
-    # eigenen Profil: Steht der Alias-Ordner eines Benutzers im Maschinen-PATH,
-    # findet Get-Command ihn auch unter SYSTEM, starten laesst er sich dort aber
-    # nicht ("Das System kann auf die Datei nicht zugreifen").
-    $own = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { '' }
-    $cmd = Get-Command winget -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and ($cmd.Source -notmatch '\\AppData\\Local\\Microsoft\\WindowsApps\\' -or $cmd.Source -eq $own)) {
-        return $cmd.Source
-    }
-    if ($own -and (Test-Path -LiteralPath $own)) { return $own }
+    # Feste Orte zuerst, PATH zuletzt: Das Ergebnis laeuft als SYSTEM, ein
+    # PATH-Treffer koennte aus einem fuer Benutzer beschreibbaren Ordner im
+    # Maschinen-PATH stammen (winget.bat/.exe untergeschoben).
     $base = 'C:\Program Files\WindowsApps'
-    if (-not (Test-Path -LiteralPath $base)) { return $null }
-    $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue `
-        | Where-Object { $_.Name -like 'Microsoft.DesktopAppInstaller_*_x64__*' } `
-        | Sort-Object Name -Descending
-    foreach ($d in $dirs) {
-        $exe = Join-Path $d.FullName 'winget.exe'
-        if (Test-Path -LiteralPath $exe) {
-            Ensure-VCLibsInPath
-            if ($env:PATH -notlike "*$($d.FullName)*") {
-                $mp2 = [Environment]::GetEnvironmentVariable('PATH', 'Machine')
-                if ($mp2 -notlike "*$($d.FullName)*") {
-                    [Environment]::SetEnvironmentVariable('PATH', "$mp2;$($d.FullName)", 'Machine')
+    if (Test-Path -LiteralPath $base) {
+        $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue `
+            | Where-Object { $_.Name -like 'Microsoft.DesktopAppInstaller_*_x64__*' } `
+            | Sort-Object { try { [version](($_.Name -split '_')[1]) } catch { [version]'0.0' } } -Descending
+        foreach ($d in $dirs) {
+            $exe = Join-Path $d.FullName 'winget.exe'
+            if (Test-Path -LiteralPath $exe) {
+                Ensure-VCLibsInPath
+                if ($env:PATH -notlike "*$($d.FullName)*") {
+                    $mp2 = [Environment]::GetEnvironmentVariable('PATH', 'Machine')
+                    if ($mp2 -notlike "*$($d.FullName)*") {
+                        [Environment]::SetEnvironmentVariable('PATH', "$mp2;$($d.FullName)", 'Machine')
+                    }
+                    $env:PATH = "$env:PATH;$($d.FullName)"
                 }
-                $env:PATH = "$env:PATH;$($d.FullName)"
+                return $exe
             }
-            return $exe
         }
+    }
+    # App-Alias (...\AppData\Local\Microsoft\WindowsApps\winget.exe) nur aus dem
+    # eigenen Profil (Benutzerkontext; SYSTEM darf WindowsApps lesen, ein
+    # Benutzer nicht): Steht der Alias-Ordner eines anderen Benutzers im
+    # Maschinen-PATH, laesst er sich unter SYSTEM nicht starten.
+    $own = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { '' }
+    if ($own -and (Test-Path -LiteralPath $own)) { return $own }
+    $cmd = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source -notmatch '\\AppData\\Local\\Microsoft\\WindowsApps\\') {
+        return $cmd.Source
     }
     return $null
 }

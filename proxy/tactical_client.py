@@ -277,7 +277,10 @@ class TacticalClient:
                 if r.status_code == 404:
                     return {"exists": False, "status": "not_found", "hostname": ""}
                 if r.status_code != 200:
-                    return {"exists": False, "status": f"http_{r.status_code}", "hostname": ""}
+                    # 502/503 beim Tactical-Neustart, 429, 401 … sagen nichts
+                    # darueber, ob der Agent existiert — wie ein Netzfehler
+                    # behandeln (die Aufrufer queuen dann statt hart zu failen).
+                    return {"exists": True, "status": "check_failed", "hostname": ""}
                 data = r.json()
                 return {
                     "exists": True,

@@ -12,6 +12,7 @@ Login-Flows:
 """
 import hashlib
 import secrets
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -43,6 +44,16 @@ def hash_password(plain: str) -> str:
         dklen=_SCRYPT_DKLEN,
     )
     return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${h.hex()}"
+
+
+_DUMMY_HASH: str | None = None
+
+
+def _dummy_hash() -> str:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password(secrets.token_hex(16))
+    return _DUMMY_HASH
 
 
 def verify_password(plain: str, stored: str | None) -> bool:
@@ -196,12 +207,15 @@ async def authenticate_local(username: str, password: str) -> dict | None:
     if not username or not password:
         return None
 
-    # Normaler DB-Lookup
+    # Normaler DB-Lookup. scrypt laeuft im Thread (blockiert sonst den
+    # Event-Loop) und auch fuer unbekannte/SSO-only Namen gegen einen
+    # Dummy-Hash — sonst verraet die Antwortzeit, welche Namen existieren.
     user = await database.get_admin_user_by_username(username)
-    if user and user.get("is_active"):
-        if verify_password(password, user.get("password_hash")):
-            await database.touch_admin_login(user["id"])
-            return user
+    stored = (user or {}).get("password_hash") if (user and user.get("is_active")) else None
+    ok = await asyncio.to_thread(verify_password, password, stored or _dummy_hash())
+    if stored and ok:
+        await database.touch_admin_login(user["id"])
+        return user
 
     # Bootstrap-Fallback nur wenn KEINE aktiven User existieren
     active_count = await database.count_active_admins()
@@ -362,6 +376,36 @@ def _get_jwks_client(tenant: str):
     return client
 
 
+_JWKS_REFRESH_MIN_INTERVAL = 300
+_JWKS_LAST_REFRESH: dict[str, float] = {}
+
+
+def _signing_key_for(tenant: str, token: str):
+    """Schluessel zum kid des Tokens. Unbekannte kids loesen hoechstens alle
+    5 Minuten einen neuen JWKS-Abruf aus — sonst koennte jeder Aufrufer mit
+    erfundenen kids beliebig viele Abrufe bei Microsoft erzwingen."""
+    import jwt
+    try:
+        kid = jwt.get_unverified_header(token).get("kid")
+    except Exception:
+        raise ValueError("Token-Header unlesbar")
+    if not kid:
+        raise ValueError("Token ohne kid")
+    client = _get_jwks_client(tenant)
+    keys = client.get_signing_keys()
+    key = next((k for k in keys if k.key_id == kid), None)
+    if key is None:
+        now = time.time()
+        if now - _JWKS_LAST_REFRESH.get(tenant, 0.0) < _JWKS_REFRESH_MIN_INTERVAL:
+            raise ValueError("Unbekannter Signaturschluessel")
+        _JWKS_LAST_REFRESH[tenant] = now
+        keys = client.get_signing_keys(refresh=True)
+        key = next((k for k in keys if k.key_id == kid), None)
+        if key is None:
+            raise ValueError("Unbekannter Signaturschluessel")
+    return key
+
+
 def verify_azure_id_token(token: str) -> dict:
     """
     Validiert ein Entra-id_token aus dem MSAL-Popup. Wirft ValueError bei
@@ -381,7 +425,9 @@ def verify_azure_id_token(token: str) -> dict:
         raise ValueError("Kein Token")
 
     try:
-        signing_key = _get_jwks_client(tenant).get_signing_key_from_jwt(token)
+        signing_key = _signing_key_for(tenant, token)
+    except ValueError:
+        raise
     except Exception as e:
         raise ValueError(f"Signing-Key nicht auffindbar: {e}")
 

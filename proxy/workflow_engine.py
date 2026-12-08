@@ -367,6 +367,18 @@ async def resume(run_id: int, from_step: int | None = None):
         )
         logger.info("workflow run %d resume: skip-to-step %d", run_id, from_step)
 
+    # Pausierter Run, dessen Step noch auf dem Agent laeuft (oder auf den
+    # Neustart wartet): nur wieder auf running setzen — der Callback
+    # schaltet weiter. Ein erneutes Dispatch wuerde den Step doppelt starten.
+    if run["status"] == "paused" and from_step is None:
+        state = _parse_json(run.get("step_state"), {})
+        open_rows = await database.get_open_action_logs_for_run(run_id)
+        if (isinstance(state, dict) and state.get("reboot_pending")) or \
+                any(r["status"] in ("running", "queued") for r in open_rows):
+            await database.update_workflow_run(run_id, status="running")
+            logger.info("workflow run %d resumed, Step laeuft noch — kein neues Dispatch", run_id)
+            return
+
     # Orphane action_logs des Runs cleanen (Container-Restart-Zombies o.ae.)
     cleaned = await database.abort_orphan_action_logs_for_run(
         run_id,
@@ -565,21 +577,33 @@ async def recover_after_restart():
                         continue
                 except Exception as e:
                     logger.warning("recover: deadline parse fuer run %d: %s", run_id, e)
-            # Deadline noch gueltig oder nicht gesetzt — re-dispatch.
-            # Vorher orphan action_logs cleanen damit Re-Dispatch nicht in
-            # einen Doppel-pending-Konflikt laeuft (Container-Restart hat den
-            # fire-and-forget _deliver_command_bg ggf. gekillt bevor Tactical
-            # den Befehl annahm — Zombie-action_log mit status=running ist die
-            # Folge, der Re-Dispatch wuerde sonst eine Exception werfen).
+            # Deadline noch gueltig oder nicht gesetzt. Nur neu zustellen, was
+            # der Agent sicher noch nicht hat — ein laufender Step (Install,
+            # Skript oder Neustart mit registriertem Callback-Task) arbeitet
+            # auf dem Agent weiter und meldet sich per Callback; ein zweites
+            # Dispatch wuerde ihn doppelt starten. Haengt er, greift die
+            # Step-Deadline (check_timeouts).
+            state = _parse_json(run.get("step_state"), {})
+            if isinstance(state, dict) and state.get("reboot_pending"):
+                logger.info("recover: run %d wartet auf Neustart — unveraendert", run_id)
+                continue
             try:
-                cleaned = await database.abort_orphan_action_logs_for_run(
-                    run_id,
-                    error_summary="Container-Restart waehrend Dispatch — orphan action_log",
-                )
-                if cleaned:
-                    logger.info("recover: run %d — %d orphan action_log(s) auf error gesetzt", run_id, cleaned)
+                open_rows = await database.get_open_action_logs_for_run(run_id)
             except Exception as e:
-                logger.warning("recover: orphan-action_log cleanup fuer run %d: %s", run_id, e)
+                logger.warning("recover: action_log-Abfrage fuer run %d: %s", run_id, e)
+                continue
+            statuses = {r["status"] for r in open_rows}
+            if "running" in statuses:
+                logger.info("recover: run %d — Step laeuft auf dem Agent, warte auf Callback", run_id)
+                continue
+            if "pending" in statuses or "queued" in statuses:
+                # Belegt, aber nicht zugestellt → zurueck in die Warteschlange;
+                # der Queue-Tick stellt zu (queued bleibt einfach stehen).
+                for r in open_rows:
+                    if r["status"] == "pending":
+                        await database.release_claim(r["id"], "restart")
+                logger.info("recover: run %d — Step wartet in der Warteschlange", run_id)
+                continue
             logger.info("recover: re-dispatche workflow run %d (step=%d)", run_id, run.get("current_step", 0))
             _spawn_bg(dispatch_current_step(run_id))
     except Exception as e:
@@ -665,6 +689,18 @@ async def _dispatch_install_step(
         # offener Uninstall) → Step scheitert sichtbar statt still zu haengen.
         if res.get("action") in ("install", "upgrade", "reinstall") and res.get("log_id"):
             adopted = await database.adopt_for_workflow(res["log_id"], run_id, prio)
+            if not adopted:
+                # Nicht uebernommen: gehoert er diesem Run schon, ist alles
+                # gut. Gehoert er einem ANDEREN Run, advanced dessen Callback
+                # nur den anderen — dieser Step wuerde bis zum Timeout haengen.
+                other = (await database.get_action_log_detail(res["log_id"]) or {}).get("workflow_run_id")
+                if other and int(other) != int(run_id):
+                    logger.warning(
+                        "workflow run %d install-step %r: offener Eintrag %s gehoert zu Run %s — Step scheitert",
+                        run_id, package_name, res["log_id"], other,
+                    )
+                    await database.update_workflow_run(run_id, status="failed")
+                    return
             logger.info(
                 "workflow run %d install-step %r: offenen Eintrag %s %s",
                 run_id, package_name, res["log_id"],
@@ -711,10 +747,12 @@ def _script_code(run_id: int, raw_code: str) -> str:
     import base64 as _b64
     code_b64 = _b64.b64encode(raw_code.encode("utf-8")).decode("ascii")
     lines = [
-        f"$_wfTmp = [System.IO.Path]::Combine($env:TEMP, 'softshelf-wf-{run_id}.ps1')",
+        # $env:TEMP ist unter SYSTEM der geschuetzte Auftragsordner (siehe
+        # _PS_SECURE_WORKDIR), der Name zusaetzlich zufaellig.
+        f"$_wfTmp = [System.IO.Path]::Combine($env:TEMP, 'softshelf-wf-{run_id}-' + [guid]::NewGuid().ToString('N') + '.ps1')",
         "[System.IO.File]::WriteAllBytes($_wfTmp, "
         f"[byte[]](0xEF,0xBB,0xBF) + [Convert]::FromBase64String('{code_b64}'))",
-        "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $_wfTmp 2>&1",
+        r"& (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $_wfTmp 2>&1",
         "$global:LASTEXITCODE = $LASTEXITCODE",
         "Remove-Item $_wfTmp -Force -ErrorAction SilentlyContinue",
     ]
@@ -848,7 +886,8 @@ async def _dispatch_reboot_step(
     else:
         brand = (await runtime_value("admin_portal_title")) or "Softshelf"
         message = f"{brand}: Systemneustart erforderlich"
-    max_deferrals = int(payload.get("max_deferrals") or 3)
+    _md = payload.get("max_deferrals")
+    max_deferrals = 3 if _md in (None, "") else int(_md)
 
     # message fuer shutdown /c darf max. 512 Zeichen haben, kein Newline
     safe_shutdown_msg = message.replace('"', "'").replace("\n", " ")[:512]
@@ -870,21 +909,32 @@ async def _dispatch_reboot_step(
     # und ein reiner AtStartup-Versuch ins Leere geht. Bei Erfolg loescht sich
     # der Task selbst — bei Misserfolg bleibt er registriert und versucht es
     # beim naechsten Logon erneut.
+    #
+    # Das Callback-Skript steckt per -EncodedCommand direkt in der Task-Aktion
+    # statt als .ps1 in C:\Windows\Temp: dort duerfen normale Benutzer Dateien
+    # anlegen — eine vorab angelegte Datei mit dem (vorhersagbaren) Namen
+    # liesse sich nach dem Schreiben austauschen und liefe dann als SYSTEM.
+    #
+    # Gemeldet wird nur, wenn der Rechner seit dem Registrieren wirklich neu
+    # gestartet ist (Boot-Zeit nach Registrierzeit) — sonst wuerde ein
+    # Ab-/Anmelden (AtLogOn) den Neustart-Schritt als erledigt melden.
+    # 404 = Auftrag auf dem Server unbekannt (z. B. Log bereinigt) → Task weg.
     reboot_script = f"""$ErrorActionPreference = 'Continue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-$taskName = '{ps_task_name}'
-$callbackUrl = '{ps_callback_url}'
 
 $postScript = @'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $url = '{ps_callback_url}'
+$reg = [DateTime]::Parse('__SF_REG__', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
 $body = '{{"exit_code":0,"output":"Neustart abgeschlossen","success":true,"final":true}}'
-# Lange Retry-Strecke: VPN-/ZTNA-Tunnel braucht oft 1-3 min nach Logon
 $delays = @(0, 10, 20, 40, 60, 90, 120, 180, 240)
-$ok = $false
+$done = $false
 foreach ($d in $delays) {{
     if ($d -gt 0) {{ Start-Sleep -Seconds $d }}
+    try {{
+        $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime()
+    }} catch {{ continue }}
+    if ($boot -lt $reg.AddSeconds(-60)) {{ exit 0 }}
     try {{
         $req = [Net.HttpWebRequest]::Create($url)
         $req.Method = 'POST'
@@ -895,26 +945,29 @@ foreach ($d in $delays) {{
         $req.ContentLength = $bytes.Length
         $s = $req.GetRequestStream(); $s.Write($bytes,0,$bytes.Length); $s.Close()
         $req.GetResponse().Close()
-        $ok = $true
+        $done = $true
         break
+    }} catch [Net.WebException] {{
+        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {{ $done = $true; break }}
     }} catch {{}}
 }}
-# Task NUR bei Erfolg loeschen — sonst bleibt er fuer naechsten Logon-Versuch erhalten.
-if ($ok) {{
-    schtasks /Delete /TN '{ps_task_name}' /F 2>$null
+if ($done) {{
+    & (Join-Path $env:SystemRoot 'System32\\schtasks.exe') /Delete /TN '{ps_task_name}' /F 2>$null
 }}
 '@
+$postScript = $postScript.Replace('__SF_REG__', (Get-Date).ToUniversalTime().ToString('o'))
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($postScript))
 
-# Script in TEMP ablegen
-$scriptPath = Join-Path (Join-Path $env:SystemRoot 'Temp') 'sf_reboot_cb_{run_id}.ps1'
-[System.IO.File]::WriteAllText($scriptPath, $postScript, [Text.Encoding]::UTF8)
+# Altes Muster (bis 2.10): Callback-Skript als Datei im Windows-Temp-Ordner
+Remove-Item -LiteralPath (Join-Path $env:SystemRoot 'Temp\\sf_reboot_cb_{run_id}.ps1') -Force -ErrorAction SilentlyContinue
 
 # Zwei Trigger anlegen: AtStartup (SYSTEM, Tunnel evtl. noch nicht da) +
 # AtLogon (irgendein User — typischerweise wenn der VPN-Client auch ready ist).
 $tStart = New-ScheduledTaskTrigger -AtStartup
 $tLogon = New-ScheduledTaskTrigger -AtLogOn
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptPath`""
+$action = New-ScheduledTaskAction `
+    -Execute (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') `
+    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded"
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 8) `
     -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances IgnoreNew
@@ -935,14 +988,22 @@ Write-Output "Warte auf Reboot-Trigger vom Client oder Force-Timeout..."
         await database.update_workflow_run(run_id, status="failed")
         return
 
-    # Step-State: reboot_pending=True damit Client-Polling es sehen kann
-    step_state = json.dumps({
+    # Step-State: reboot_pending=True damit Client-Polling es sehen kann.
+    # retry_count uebernehmen — sonst setzt jeder Retry den Zaehler zurueck
+    # und ein Reboot-Step mit retry:N auf einem offline-Agent laeuft endlos.
+    prev_state = _parse_json(
+        ((await database.get_workflow_run(run_id)) or {}).get("step_state"), {},
+    )
+    new_state = {
         "reboot_pending": True,
         "deferrals": 0,
         "max_deferrals": max_deferrals,
         "job_id": job_id,
         "task_name": task_name,
-    })
+    }
+    if prev_state.get("retry_count"):
+        new_state["retry_count"] = prev_state["retry_count"]
+    step_state = json.dumps(new_state)
     await database.update_workflow_run(run_id, step_state=step_state)
 
     log_id = await database.create_action_log(

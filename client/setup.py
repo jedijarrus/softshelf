@@ -172,7 +172,15 @@ def step_copy_files() -> str:
     os.makedirs(INSTALL_DIR, exist_ok=True)
     src = resource_path(EXE_FILENAME)
     dst = os.path.join(INSTALL_DIR, EXE_FILENAME)
-    shutil.copy2(src, dst)
+    try:
+        shutil.copy2(src, dst)
+    except PermissionError:
+        # Tray laeuft noch (Neuinstallation ohne vorheriges Beenden, z. B.
+        # per GUI oder RMM-Deploy): beenden und erneut kopieren. step_launch
+        # startet ihn danach wieder.
+        _kill_tray()
+        time.sleep(2.0)
+        shutil.copy2(src, dst)
     return dst
 
 
@@ -310,9 +318,86 @@ def _load_session_apis():
     _kernel32.MoveFileExW.restype = wintypes.BOOL
     _kernel32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
 
+    _kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+    _kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+
+    _kernel32.CreateMutexW.restype = wintypes.HANDLE
+    _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+
+    _kernel32.CreateDirectoryW.restype = wintypes.BOOL
+    _kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, wintypes.LPVOID]
+
+    _kernel32.LocalFree.restype = wintypes.HLOCAL
+    _kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+
 
 _kernel32 = None
 _load_session_apis()
+
+
+def _system32(name: str) -> str:
+    """Absoluter Pfad eines System-Programms.
+
+    Nie nur den Programmnamen an subprocess geben: CreateProcess sucht dann
+    ZUERST im Verzeichnis der laufenden EXE. Laeuft das Setup als SYSTEM aus
+    einem Ordner, in dem Benutzer Dateien anlegen duerfen (C:\\Windows\\Temp),
+    liefe eine dort hinterlegte taskkill.exe/powershell.exe als SYSTEM.
+    """
+    buf = ctypes.create_unicode_buffer(260)
+    n = _kernel32.GetSystemDirectoryW(buf, 260)
+    base = buf.value if 0 < n < 260 else os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+    )
+    return os.path.join(base, name)
+
+
+def _powershell_exe() -> str:
+    return _system32(os.path.join("WindowsPowerShell", "v1.0", "powershell.exe"))
+
+
+def _make_private_dir(parent: str, prefix: str) -> str:
+    """Legt einen Ordner mit zufaelligem Namen an, den nur SYSTEM und
+    Administratoren lesen/schreiben duerfen (ACL schon beim Anlegen, kein
+    Zeitfenster). Fuer Kopien des Setups, die als SYSTEM/Admin starten."""
+    import secrets as _secrets
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    conv = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    conv.restype = wintypes.BOOL
+    conv.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                     ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.ULONG)]
+
+    class _SA(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD),
+                    ("lpSecurityDescriptor", wintypes.LPVOID),
+                    ("bInheritHandle", wintypes.BOOL)]
+
+    sd = wintypes.LPVOID()
+    # P = geschuetzt (keine Vererbung von oben), Vollzugriff SYSTEM + Admins
+    if not conv("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, ctypes.byref(sd), None):
+        raise OSError(ctypes.get_last_error(), "Sicherheitsbeschreibung")
+    try:
+        sa = _SA(ctypes.sizeof(_SA), sd, False)
+        path = os.path.join(parent, f"{prefix}{_secrets.token_hex(8)}")
+        if not _kernel32.CreateDirectoryW(path, ctypes.byref(sa)):
+            raise OSError(ctypes.get_last_error(), f"Ordner {path}")
+        return path
+    finally:
+        _kernel32.LocalFree(sd)
+
+
+def _kill_tray(session0_only: bool = False):
+    """Beendet laufende Tray-Instanzen. session0_only: nur Zombie-Instanzen in
+    Session 0 — die Trays angemeldeter Benutzer (auch per RDP) bleiben."""
+    cmd = [_system32("taskkill.exe"), "/f", "/im", EXE_FILENAME]
+    if session0_only:
+        cmd += ["/fi", "SESSION eq 0"]
+    try:
+        subprocess.call(cmd, creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception:
+        pass
 
 
 def current_session_id() -> int:
@@ -494,57 +579,39 @@ def step_register_uninstall_entry(
 
 # ── Uninstall-Lock + Status-GUI ────────────────────────────────────────────────
 
-def _uninstall_lock_path() -> str:
-    """Lock-File in ProgramData (gleicher Pfad fuer SYSTEM und elevated User).
-
-    %TEMP% waere fuer SYSTEM `C:\\Windows\\Temp` und fuer den UAC-User dessen
-    %LOCALAPPDATA%\\Temp — verschiedene Pfade, dann schuetzt der Lock nicht
-    zwischen den Kontexten. ProgramData ist dagegen system-weit gleich.
-    """
-    base = os.environ.get("ProgramData") or r"C:\ProgramData"
-    d = os.path.join(base, PRODUCT_SLUG)
-    try:
-        os.makedirs(d, exist_ok=True)
-    except Exception:
-        pass
-    return os.path.join(d, "uninstall.lock")
+_uninstall_mutex = None
 
 
 def _try_acquire_uninstall_lock() -> bool:
-    """Versucht eine Lock-Datei exklusiv anzulegen.
+    """Systemweiter Mutex gegen doppelte Deinstallation (Doppelklick,
+    SYSTEM und UAC-Benutzer gleichzeitig).
 
-    Falls bereits da: pruefen ob der haltende PID noch lebt. Wenn ja → False.
-    Wenn der Halter tot ist → Lock uebernehmen.
+    Bewusst keine Lock-Datei: ein Ordner unter ProgramData kann von einem
+    normalen Benutzer vorab angelegt werden (er ist dann Besitzer); per
+    Junction auf ein Objektmanager-Symlink haette das unlink() des Locks als
+    SYSTEM eine beliebige Datei geloescht. Ein Mutex hinterlaesst nichts und
+    wird beim Prozessende (auch Absturz) frei (WAIT_ABANDONED = uebernommen).
     """
-    path = _uninstall_lock_path()
-    for _ in range(2):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            try:
-                os.write(fd, str(os.getpid()).encode("ascii"))
-            finally:
-                os.close(fd)
-            return True
-        except FileExistsError:
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    pid = int((f.read().strip() or "0"))
-            except Exception:
-                pid = 0
-            if pid and _pid_alive(pid):
-                return False
-            try:
-                os.unlink(path)
-            except Exception:
-                pass
+    global _uninstall_mutex
+    h = _kernel32.CreateMutexW(None, False, f"Global\\{PRODUCT_SLUG}-uninstall")
+    if not h:
+        return True  # im Zweifel nicht blockieren
+    r = _kernel32.WaitForSingleObject(h, 0)
+    if r in (0x0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+        _uninstall_mutex = h
+        return True
+    _kernel32.CloseHandle(h)
     return False
 
 
 def _release_uninstall_lock():
-    try:
-        os.unlink(_uninstall_lock_path())
-    except Exception:
-        pass
+    global _uninstall_mutex
+    if _uninstall_mutex:
+        try:
+            _kernel32.CloseHandle(_uninstall_mutex)
+        except Exception:
+            pass
+        _uninstall_mutex = None
 
 
 def _show_uninstall_window_and_run(work_fn) -> tuple[bool, str]:
@@ -670,16 +737,13 @@ def do_uninstall(status_cb=None, finalize: bool = False, orig_pid: int = 0):
             time.sleep(0.1)
 
     status("Beende laufende Instanzen...")
-    subprocess.call(
-        ["taskkill", "/f", "/im", EXE_FILENAME],
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    _kill_tray()
     # Auch andere setup.exe-Instanzen ausser uns selbst killen. /fi-Filter
     # werden AND-verknuepft, IMAGENAME engt auf den Slug ein damit wir keine
     # fremden setup.exe-Prozesse abrasieren.
     my_pid = os.getpid()
     subprocess.call(
-        ["taskkill", "/f",
+        [_system32("taskkill.exe"), "/f",
          "/fi", f"IMAGENAME eq {SETUP_EXE_FILENAME}",
          "/fi", f"PID ne {my_pid}"],
         creationflags=subprocess.CREATE_NO_WINDOW,
@@ -729,10 +793,15 @@ def do_uninstall(status_cb=None, finalize: bool = False, orig_pid: int = 0):
     _retry_rmtree(INSTALL_DIR, status_cb=status_cb)
 
     if finalize:
-        # Eigene Temp-Kopie nach Reboot loeschen lassen — wir koennen uns
-        # nicht selbst entlinken solange wir noch laufen.
+        # Eigene Temp-Kopie (und ihren privaten Ordner) nach Reboot loeschen
+        # lassen — wir koennen uns nicht selbst entlinken solange wir laufen.
+        # Reihenfolge zaehlt: erst die Datei, dann der dann leere Ordner.
         try:
-            _kernel32.MoveFileExW(sys.executable or "", None, _MOVEFILE_DELAY_UNTIL_REBOOT)
+            me = sys.executable or ""
+            _kernel32.MoveFileExW(me, None, _MOVEFILE_DELAY_UNTIL_REBOOT)
+            parent = os.path.dirname(me)
+            if os.path.basename(parent).lower().startswith(f"{PRODUCT_SLUG.lower()}-uninstall-"):
+                _kernel32.MoveFileExW(parent, None, _MOVEFILE_DELAY_UNTIL_REBOOT)
         except Exception:
             pass
 
@@ -797,7 +866,7 @@ def launch_in_user_session_via_schtasks(exe_path: str) -> bool:
     )
     try:
         result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive",
+            [_powershell_exe(), "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-Command", ps],
             capture_output=True, text=True, timeout=90,
             creationflags=subprocess.CREATE_NO_WINDOW,
@@ -828,14 +897,10 @@ def step_launch(exe_path: str):
     cur = current_session_id()
     _launch_log(f"step_launch start, cur_session={cur}, exe={exe_path}")
     if cur == 0:
-        # Erst etwaige Zombie-Tray-Instanzen aus Session 0 killen.
-        try:
-            subprocess.call(
-                ["taskkill", "/f", "/im", EXE_FILENAME],
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-        except Exception:
-            pass
+        # Erst etwaige Zombie-Tray-Instanzen aus Session 0 killen — nur dort:
+        # die Trays angemeldeter Benutzer anderer Sitzungen (RDP) bleiben,
+        # neu gestartet wird unten nur fuer den Konsolenbenutzer.
+        _kill_tray(session0_only=True)
 
         target = active_console_session_id()
         _launch_log(f"active_console_session_id={target}")
@@ -951,12 +1016,18 @@ def run_cli_uninstall(finalize: bool = False, orig_pid: int = 0):
     )
 
     if is_in_install_dir and not finalize:
-        # Phase 1: Self-Relaunch
-        import secrets as _secrets
+        # Phase 1: Self-Relaunch. Die Kopie liegt in einem privaten Ordner
+        # (nur SYSTEM/Admins): direkt in %TEMP% — als SYSTEM C:\Windows\Temp —
+        # koennten Benutzer DLLs/EXEs ablegen, die die Kopie nachladen wuerde.
         import tempfile as _tempfile
-        tmp_dir = _tempfile.gettempdir()
-        tmp_name = f"{PRODUCT_SLUG.lower()}-uninstall-{_secrets.token_hex(4)}.exe"
-        tmp_path = os.path.join(tmp_dir, tmp_name)
+        try:
+            tmp_dir = _make_private_dir(
+                _tempfile.gettempdir(), f"{PRODUCT_SLUG.lower()}-uninstall-",
+            )
+        except Exception as e:
+            _write_error_log(f"Self-relaunch Ordner fehlgeschlagen: {e}")
+            sys.exit(1)
+        tmp_path = os.path.join(tmp_dir, f"{PRODUCT_SLUG.lower()}-uninstall.exe")
         try:
             shutil.copy2(exe_self, tmp_path)
         except Exception as e:
@@ -976,8 +1047,10 @@ def run_cli_uninstall(finalize: bool = False, orig_pid: int = 0):
 
     # Phase 2: Temp-Kopie oder externer Aufruf
     if not _try_acquire_uninstall_lock():
+        _write_error_log("Deinstallation laeuft bereits")
         _show_already_running_toast()
-        sys.exit(0)
+        # Nicht 0: sonst meldet ein RMM-Aufruf Erfolg, obwohl nichts passiert ist
+        sys.exit(2)
 
     try:
         ok, err = _show_uninstall_window_and_run(

@@ -32,12 +32,18 @@ _SCAN_SCRIPT = r"""
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# Feste Orte zuerst, PATH zuletzt (Ergebnis laeuft als SYSTEM).
 $choco = $null
-$cmd = Get-Command choco -ErrorAction SilentlyContinue
-if ($cmd) { $choco = $cmd.Source }
+$chocoCands = @()
+$chocoRoot = [Environment]::GetEnvironmentVariable('ChocolateyInstall', 'Machine')
+if ($chocoRoot) { $chocoCands += (Join-Path $chocoRoot 'bin\choco.exe') }
+$chocoCands += 'C:\ProgramData\chocolatey\bin\choco.exe'
+foreach ($c in $chocoCands) {
+    if (-not $choco -and (Test-Path -LiteralPath $c)) { $choco = $c }
+}
 if (-not $choco) {
-    $candidate = 'C:\ProgramData\chocolatey\bin\choco.exe'
-    if (Test-Path -LiteralPath $candidate) { $choco = $candidate }
+    $cmd = Get-Command choco.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { $choco = $cmd.Source }
 }
 if (-not $choco) {
     $err = @{ ok = $false; error = 'choco_not_installed' } | ConvertTo-Json -Compress
@@ -195,7 +201,8 @@ async def scan_agent(agent_id: str, timeout: int = _DEFAULT_TIMEOUT) -> dict[str
     # Bump scan_meta.last_scan_at — dieselbe Tabelle wie winget, weil das
     # Frontend-Polling auf last_scan_at OR last_action_at schaut. Beide
     # Scanner-Typen müssen den Timestamp anfassen damit das Polling triggert.
-    await database.upsert_scan_meta(agent_id, status="ok")
+    # Nur den Zeitstempel: Status/Fehlerzaehler gehoeren dem winget-Scan.
+    await database.touch_scan_meta(agent_id)
     logger.info(
         "choco scan ok for agent %s: %d rows", agent_id, len(state_rows)
     )

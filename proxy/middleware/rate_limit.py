@@ -38,6 +38,9 @@ LIMITS: dict[str, tuple[int, int]] = {
     "invite":          (10, 60),
     # Kiosk-Workflow-Start: User soll nicht aus dem Tray spammen koennen.
     "workflow_kiosk_start": (5, 60),
+    # SSO-Token-Pruefung (oeffentlich): jede unbekannte Key-ID loest einen
+    # JWKS-Abruf bei Microsoft aus — ohne Limit ein DoS-Hebel.
+    "sso_verify": (20, 60),
 }
 
 # Loopback-IPs immer vertrauenswuerdig.
@@ -104,10 +107,17 @@ def _client_ip(request: Request) -> str:
     """
     peer = request.client.host if request.client else "unknown"
     if peer in _TRUSTED_PROXIES:
-        xff = request.headers.get("x-forwarded-for", "")
+        # Alle XFF-Zeilen: schickt der Client selbst einen Header und der
+        # Proxy haengt einen eigenen an, waere der erste der gefaelschte.
+        xff = ",".join(request.headers.getlist("x-forwarded-for"))
         if xff:
             return xff.split(",")[-1].strip() or peer
     return peer
+
+
+def client_ip(request: Request) -> str:
+    """Oeffentlicher Name fuer _client_ip (Landing, Audit-Log, Sessions)."""
+    return _client_ip(request)
 
 
 def _check(ip: str, bucket: str) -> bool:
@@ -162,16 +172,12 @@ def _bucket_for(path: str) -> str | None:
         return "landing_trigger"
     if path.startswith("/invite/"):
         return "invite"
+    if path.startswith("/api/auth/azure/"):
+        return "sso_verify"
     # Kiosk-Workflow-Start (POST /api/v1/workflows/{id}/start) → eigenes Limit.
     if path.startswith("/api/v1/workflows/") and path.endswith("/start"):
         return "workflow_kiosk_start"
     return None
-
-
-def _real_peer_ip(request: Request) -> str:
-    """Echter TCP-Peer (NICHT XFF). Verwendet fuer landing-Buckets damit ein
-    Angreifer nicht via gespoofter XFF Header die Limits umgehen kann."""
-    return request.client.host if request.client else "unknown"
 
 
 async def rate_limit_middleware(request: Request, call_next):
@@ -185,13 +191,11 @@ async def rate_limit_middleware(request: Request, call_next):
         pass
     bucket = _bucket_for(request.url.path)
     if bucket:
-        # Fuer Landing-Buckets: echte Peer-IP (kein XFF-Trust), damit ein
-        # Angreifer nicht durch gespoofte Headers die Limits umgehen kann.
-        # Fuer Admin/Register: weiter XFF-Trust von loopback erlauben.
-        if bucket in ("landing_status", "landing_trigger"):
-            ip = _real_peer_ip(request)
-        else:
-            ip = _client_ip(request)
+        # Ueberall die aufgeloeste Client-IP (rechtestes XFF-Element nur von
+        # Trusted-Proxies, siehe _client_ip) — nicht faelschbar. Frueher lief
+        # Landing auf der Peer-IP: hinter dem Reverse-Proxy teilten sich damit
+        # alle Nutzer einen Bucket (3 Anfragen/min sperrten alle).
+        ip = _client_ip(request)
         if not _check(ip, bucket):
             return JSONResponse(
                 status_code=429,

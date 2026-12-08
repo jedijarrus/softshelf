@@ -622,6 +622,12 @@ async def init_db():
         if "last_telemetry_at" not in cols:
             await db.execute("ALTER TABLE agents ADD COLUMN last_telemetry_at TEXT")
 
+        # Migration: audit_log.actor (Admin-Benutzer bzw. API-Token)
+        async with db.execute("PRAGMA table_info(audit_log)") as cur:
+            al_cols = {row[1] for row in await cur.fetchall()}
+        if "actor" not in al_cols:
+            await db.execute("ALTER TABLE audit_log ADD COLUMN actor TEXT")
+
         # Migration: build_log.is_current + setup_sha (v2.4)
         async with db.execute("PRAGMA table_info(build_log)") as cur:
             bl_cols = {row[1] for row in await cur.fetchall()}
@@ -1869,8 +1875,8 @@ async def save_chocos_cache(names: list[str]):
 async def upsert_agent(agent_id: str, hostname: str):
     async with _db() as db:
         await db.execute("""
-            INSERT INTO agents (agent_id, hostname)
-            VALUES (?, ?)
+            INSERT INTO agents (agent_id, hostname, token_version)
+            VALUES (?, ?, CAST(strftime('%s', 'now') AS INTEGER))
             ON CONFLICT(agent_id) DO UPDATE SET
                 hostname  = excluded.hostname,
                 last_seen = datetime('now')
@@ -1977,8 +1983,8 @@ async def update_agent_seen(agent_id: str, hostname: str):
     """Aktualisiert last_seen für einen bekannten Agent (upsert-safe)."""
     async with _db() as db:
         await db.execute("""
-            INSERT INTO agents (agent_id, hostname)
-            VALUES (?, ?)
+            INSERT INTO agents (agent_id, hostname, token_version)
+            VALUES (?, ?, CAST(strftime('%s', 'now') AS INTEGER))
             ON CONFLICT(agent_id) DO UPDATE SET
                 hostname  = excluded.hostname,
                 last_seen = datetime('now')
@@ -1997,13 +2003,18 @@ async def update_agent_user(agent_id: str, username: str):
 
 
 async def get_token_version(agent_id: str) -> int:
-    """Aktuelle Token-Version für einen Agent. 1 wenn unbekannt."""
+    """Aktuelle Token-Version für einen Agent. -1 wenn unbekannt: Tokens eines
+    geloeschten Agents passen dann auf nichts mehr.
+
+    Neu angelegte Agents starten bei der aktuellen Unix-Zeit (upsert_agent),
+    nicht bei 1 — sonst wuerden nach Loeschen + Neu-Registrieren die alten
+    Tokens (tv 1, 2, ...) wieder gueltig."""
     async with _db() as db:
         async with db.execute(
             "SELECT token_version FROM agents WHERE agent_id = ?", (agent_id,)
         ) as cur:
             row = await cur.fetchone()
-            return row[0] if row else 1
+            return row[0] if row else -1
 
 
 async def bump_token_version(agent_id: str):
@@ -2177,8 +2188,8 @@ async def get_package_agents_version_split(
 
 async def delete_agent(agent_id: str):
     """Löscht einen Agent komplett: agent_installations + install_log + agents.
-    Tokens werden dadurch automatisch ungültig (verify_machine_token vergleicht
-    gegen einen nicht-existenten token_version → default 1, alte Tokens haben tv>1).
+    Tokens werden dadurch automatisch ungültig (get_token_version liefert fuer
+    unbekannte Agents -1; ein neu registrierter Agent startet bei der Unix-Zeit).
     Eintrag im agent_blocklist (falls vorhanden) bleibt bestehen, damit ein
     bewusst gebannter Client nach Re-Register nicht wieder auftaucht."""
     async with _db() as db:
@@ -2286,11 +2297,13 @@ async def get_install_log(agent_id: str | None = None, limit: int = 200) -> list
 
 # ── Audit Log ─────────────────────────────────────────────────────────────────
 
-async def log_request(method: str, path: str, client_ip: str, status: int, duration_ms: int):
+async def log_request(method: str, path: str, client_ip: str, status: int, duration_ms: int,
+                      actor: str | None = None):
     async with _db() as db:
         await db.execute(
-            "INSERT INTO audit_log (method, path, client_ip, status, duration_ms) VALUES (?,?,?,?,?)",
-            (method, path, client_ip, status, duration_ms),
+            "INSERT INTO audit_log (method, path, client_ip, status, duration_ms, actor) "
+            "VALUES (?,?,?,?,?,?)",
+            (method, path, client_ip, status, duration_ms, actor),
         )
         await db.commit()
 
@@ -2299,7 +2312,7 @@ async def get_audit_log(limit: int = 200) -> list[dict]:
     async with _db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT ts, method, path, client_ip, status, duration_ms FROM audit_log ORDER BY id DESC LIMIT ?",
+            "SELECT ts, method, path, client_ip, status, duration_ms, actor FROM audit_log ORDER BY id DESC LIMIT ?",
             (limit,),
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
@@ -2863,9 +2876,15 @@ async def accept_invitation(inv_id: int, user_id: int) -> bool:
         return cur.rowcount > 0
 
 
-async def delete_user_sessions(user_id: int):
+async def delete_user_sessions(user_id: int, keep_token: str | None = None):
     async with _db() as db:
-        await db.execute("DELETE FROM admin_sessions WHERE user_id = ?", (user_id,))
+        if keep_token:
+            await db.execute(
+                "DELETE FROM admin_sessions WHERE user_id = ? AND token != ?",
+                (user_id, keep_token),
+            )
+        else:
+            await db.execute("DELETE FROM admin_sessions WHERE user_id = ?", (user_id,))
         await db.commit()
 
 
@@ -3377,6 +3396,20 @@ async def upsert_scan_meta(
         await db.commit()
 
 
+async def touch_scan_meta(agent_id: str):
+    """Nur last_scan_at hochsetzen (fuer das Frontend-Polling). Der
+    choco-Scan nutzt das, damit sein Erfolg nicht den Status/Fehlerzaehler
+    des winget-Scans zuruecksetzt."""
+    async with _db() as db:
+        await db.execute(
+            "INSERT INTO agent_scan_meta (agent_id, last_scan_at) "
+            "VALUES (?, datetime('now')) "
+            "ON CONFLICT(agent_id) DO UPDATE SET last_scan_at = datetime('now')",
+            (agent_id,),
+        )
+        await db.commit()
+
+
 async def get_scan_meta(agent_id: str) -> dict | None:
     async with _db() as db:
         db.row_factory = aiosqlite.Row
@@ -3477,6 +3510,27 @@ async def get_fleet_errors(limit: int = 200, include_acked: bool = False) -> lis
             return [dict(r) for r in await cur.fetchall()]
 
 
+async def count_rollout_error_agents(package_name: str, since: str) -> int:
+    """Geraete, deren letzte abgeschlossene Aktion fuer dieses Paket seit
+    `since` (Rollout-Start) ein unbestaetigter Fehler ist. Aus action_log
+    statt agent_scan_meta: dort steht nur die LETZTE Aktion eines Geraets —
+    ein spaeterer Erfolg mit einem anderen Paket wuerde den Fehler sonst
+    verdecken, und Fehler von vor dem Rollout zaehlen nicht mit."""
+    async with _db() as db:
+        async with db.execute(
+            "SELECT COUNT(*) FROM ("
+            "  SELECT status, error_acked_at, "
+            "         ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY id DESC) AS rn "
+            "  FROM action_log "
+            "  WHERE package_name = ? AND created_at >= datetime(?) "
+            "    AND status IN ('success', 'error', 'skipped')"
+            ") WHERE rn = 1 AND status = 'error' AND error_acked_at IS NULL",
+            (package_name, since),
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0] or 0) if row else 0
+
+
 async def ack_agent_error(agent_id: str):
     """Markiert den letzten Fehler eines Agents als bestaetigt. Fehler-Text
     und -Output bleiben fuer Audit-Zwecke erhalten."""
@@ -3484,6 +3538,13 @@ async def ack_agent_error(agent_id: str):
         await db.execute(
             "UPDATE agent_scan_meta SET last_action_error_acked_at = datetime('now') "
             "WHERE agent_id = ?",
+            (agent_id,),
+        )
+        # Auch die Fehler im Verlauf als bestaetigt markieren — das
+        # Rollout-Fehler-Gate liest action_log (count_rollout_error_agents).
+        await db.execute(
+            "UPDATE action_log SET error_acked_at = datetime('now') "
+            "WHERE agent_id = ? AND status = 'error' AND error_acked_at IS NULL",
             (agent_id,),
         )
         await db.commit()
@@ -3503,6 +3564,10 @@ async def ack_all_errors() -> int:
             "UPDATE agent_scan_meta SET last_action_error_acked_at = datetime('now') "
             "WHERE last_action_error IS NOT NULL AND last_action_error != '' "
             "AND (last_action_error_acked_at IS NULL OR last_action_error_acked_at = '')"
+        )
+        await db.execute(
+            "UPDATE action_log SET error_acked_at = datetime('now') "
+            "WHERE status = 'error' AND error_acked_at IS NULL"
         )
         await db.commit()
         return count
@@ -4649,6 +4714,19 @@ async def complete_action_log(
         await db.commit()
 
 
+async def get_open_action_logs_for_run(run_id: int) -> list[dict]:
+    """Offene (queued/pending/running) action_log-Eintraege eines Runs."""
+    async with _db() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT id, status FROM action_log "
+            "WHERE workflow_run_id = ? AND status IN ('queued', 'pending', 'running') "
+            "AND completed_at IS NULL",
+            (run_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
 async def abort_orphan_action_logs_for_run(
     run_id: int, error_summary: str
 ) -> int:
@@ -4680,6 +4758,11 @@ async def timeout_stale_running_actions(max_minutes: int = 60) -> int:
     # haengend gelten. Workflow-Zeilen bleiben ausgenommen, solange ihr Run
     # aktiv ist (der hat eigene Timeouts) — ist der Run beendet, sind offene
     # Zeilen verwaist und wuerden den Installer-Slot sonst ewig blockieren.
+    # Pausierte Runs haben keine laufende Step-Deadline — ihre offenen Zeilen
+    # fallen deshalb unter den Watchdog. Ausnahme: der Neustart-Schritt, der
+    # designbedingt stundenlang auf den Post-Reboot-Callback wartet.
+    # Eigene Pakete mit laengerem install_/uninstall_timeout bekommen dieses
+    # (+15 min fuer Download/Entpacken) statt des globalen Limits.
     async with _db() as db:
         cur = await db.execute(
             "UPDATE action_log SET status = 'error', "
@@ -4687,14 +4770,22 @@ async def timeout_stale_running_actions(max_minutes: int = 60) -> int:
             "WHERE status IN ('pending', 'running') "
             "AND (workflow_run_id IS NULL OR workflow_run_id NOT IN ("
             "     SELECT id FROM workflow_runs "
-            "     WHERE status IN ('pending','running','paused'))) "
+            "     WHERE status IN ('pending','running'))) "
+            "AND NOT (action = 'reboot' AND workflow_run_id IN ("
+            "     SELECT id FROM workflow_runs WHERE status = 'paused')) "
             "AND completed_at IS NULL "
-            "AND COALESCE(claimed_at, created_at) < datetime('now', ?)",
+            "AND COALESCE(claimed_at, created_at) < datetime('now', '-' || MAX(?, "
+            "     COALESCE((SELECT MAX(COALESCE(p.install_timeout, 0), "
+            "                          COALESCE(p.uninstall_timeout, 0)) "
+            "               FROM packages p "
+            "               WHERE p.name = action_log.package_name "
+            "                 AND action_log.pkg_type = 'custom'), 0) / 60 + 15"
+            ") || ' minutes')",
             (
                 f"Timeout: kein Callback innerhalb {int(max_minutes)} min "
                 "(Agent-Prozess vermutlich haengen geblieben, z.B. winget am "
                 "Installer-Lock).",
-                f"-{int(max_minutes)} minutes",
+                int(max_minutes),
             ),
         )
         await db.commit()
@@ -4833,12 +4924,26 @@ async def requeue_action_log(log_id: int) -> bool:
     command-reachable ist. Genutzt wenn die Tactical-Zustellung scheitert
     (z.B. 400 direkt nach Reboot, NATS noch nicht reconnected), der Agent
     aber laut Tactical noch existiert. Returns True wenn betroffen."""
+    # Auto-Retry-Zeilen entstehen ohne Lane (create_action_log). Ohne Lane
+    # holt der Queue-Tick sie nie wieder ab — dann Lane/Prioritaet nachtragen.
     async with _db() as db:
+        async with db.execute(
+            "SELECT pkg_type, action, lane, priority FROM action_log WHERE id = ?",
+            (log_id,),
+        ) as c:
+            row = await c.fetchone()
+        if not row:
+            return False
+        lane = row[2] or lane_for(row[0], row[1])
+        if lane == "none":
+            return False
+        prio = row[3] if row[3] is not None else PRIO_CONTINUATION
         cur = await db.execute(
             "UPDATE action_log SET status = 'queued', job_id = NULL, "
-            "completed_at = NULL "
+            "completed_at = NULL, claimed_at = NULL, lane = ?, priority = ?, "
+            "queued_at = COALESCE(queued_at, datetime('now')) "
             "WHERE id = ? AND status IN ('pending', 'running')",
-            (log_id,),
+            (lane, prio, log_id),
         )
         await db.commit()
         return cur.rowcount > 0
@@ -5868,10 +5973,36 @@ async def get_pending_actions_for_agent(agent_id: str) -> list[dict]:
     max_deferrals = int(payload.get("max_deferrals", 3))
     deferrals = int(state.get("deferrals", 0))
 
+    # Countdown als feste Deadline (beim ersten Ausliefern gesetzt): wird der
+    # Dialog per X geschlossen und beim naechsten Poll neu gezeigt, laeuft die
+    # Restzeit weiter statt wieder bei vollem Countdown zu beginnen. Nach
+    # einem Verschieben wird die Deadline geloescht und neu gesetzt.
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    countdown_total = int(payload.get("countdown", 300))
+    now = _dt.now(_tz.utc)
+    deadline = None
+    raw_dl = state.get("countdown_deadline")
+    if raw_dl:
+        try:
+            deadline = _dt.fromisoformat(str(raw_dl))
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=_tz.utc)
+        except Exception:
+            deadline = None
+    if deadline is None:
+        deadline = now + _td(seconds=countdown_total)
+        new_state = dict(state)
+        new_state["countdown_deadline"] = deadline.isoformat()
+        # CAS: ein paralleles defer/reboot-now darf nicht ueberschrieben werden
+        await cas_workflow_step_state(
+            run["id"], run.get("step_state"), json.dumps(new_state),
+        )
+    remaining = int((deadline - now).total_seconds())
+
     action = {
         "type": "reboot",
         "message": payload.get("message", "Ein Neustart ist erforderlich."),
-        "countdown": int(payload.get("countdown", 300)),
+        "countdown": max(10, min(countdown_total, remaining)),
         "can_defer": deferrals < max_deferrals,
         "run_id": run["id"],
         "step": step_idx,

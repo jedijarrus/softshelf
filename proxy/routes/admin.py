@@ -20,7 +20,7 @@ from fastapi import (
     APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile,
 )
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, FileResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -186,10 +186,20 @@ _ADMIN_ONLY_PATHS = (
     "/admin/api/profiles",           # Profile-Edit + Create + Delete
     "/admin/api/rescan-secret",
     "/admin/api/scheduled",          # Maintenance-Windows: create + delete admin only
+    # Workflows enthalten PowerShell-Skripte, die als SYSTEM laufen, und
+    # koennen im Kiosk freigegeben werden — Anlegen/Aendern nur admin.
+    "/admin/api/workflows",
+    "/admin/api/health/probe-build",  # stoesst einen EXE-Build an
     # Agents: Ring-Mutation + Ban/Unban + Delete sind admin-only.
     # Dispatch (install/uninstall/update-all/ack-error) bleibt operator OK.
     "/admin/api/agents/",
 )
+
+# Lesende Routen, die trotzdem nur admin darf (Routen-Vorlagen)
+_ADMIN_ONLY_GET_ROUTES = frozenset({
+    "/admin/api/packages/{name}/download",
+    "/admin/api/packages/{name}/versions/{version_id}/download",
+})
 
 # Rolle 'messages' (v2.11): nur Mitteilungen + Zielgruppen, sonst nichts —
 # auch kein Lesen. Wird vor dem pauschalen GET-Freibrief geprueft.
@@ -250,6 +260,10 @@ async def _require_admin(request: Request) -> dict:
             user = tok_row  # contains username/display_name/role via JOIN
             api_scope = scope
             request.state.api_token_id = tok_row.get("id")
+        else:
+            # Ungueltiger Bearer: nicht still aufs Cookie zurueckfallen — die
+            # CSRF-Middleware laesst Bearer-Requests ohne Pruefung durch.
+            raise HTTPException(status_code=401, detail="API-Token ungueltig")
 
     if not user:
         session_token = request.cookies.get(admin_auth.SESSION_COOKIE)
@@ -264,6 +278,11 @@ async def _require_admin(request: Request) -> dict:
     role = user.get("role") or "admin"
     method = request.method.upper()
     path = request.url.path
+    # Fuer das Audit-Log: wer hat gehandelt (Benutzer, ggf. per API-Token)
+    request.state.admin_actor = (
+        (user.get("username") or "?")
+        + (f" (token {request.state.api_token_id})" if api_scope else "")
+    )
 
     # API-Token Scope read = nur GETs (inkl. HEAD/OPTIONS — read-safe).
     if api_scope == "read" and method not in ("GET", "HEAD", "OPTIONS"):
@@ -291,6 +310,16 @@ async def _require_admin(request: Request) -> dict:
             detail="Die Rolle Mitteilungen hat nur Zugriff auf Mitteilungen und Zielgruppen.",
         )
 
+    # Paket-Dateien (Installer mit evtl. eingebetteten Lizenzschluesseln)
+    # nur fuer admin, auch lesend.
+    if method == "GET" and role != "admin":
+        tmpl = getattr(request.scope.get("route"), "path", None) or path
+        if tmpl in _ADMIN_ONLY_GET_ROUTES:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Download nur fuer admin-Rolle. Deine Rolle: {role}.",
+            )
+
     # GETs ueberall frei fuer alle Rollen
     if method == "GET":
         return user
@@ -313,8 +342,13 @@ async def _require_admin(request: Request) -> dict:
         # Also: prüfe ob irgendein Exception-Suffix im Pfad vorkommt nach dem
         # Prefix-Match. Wir nutzen "endswith ODER enthaelt /suffix/"
         # (z.B. /install/PAKET), beides als Operator-Aktion zulaessig.
+        # Gegen die Routen-Vorlage pruefen, nicht den konkreten Pfad: sonst
+        # wuerde ein Paket namens "install" (PATCH /admin/api/enable/install)
+        # als Operator-Aktion durchgehen.
+        route = request.scope.get("route")
+        tmpl = getattr(route, "path", None) or path
         for suffix in _ADMIN_ONLY_EXCEPTIONS:
-            if path.endswith(suffix) or (suffix + "/") in path:
+            if tmpl.endswith(suffix) or (suffix + "/") in tmpl:
                 return user
         raise HTTPException(
             status_code=403,
@@ -513,7 +547,8 @@ async def azure_verify(request: Request, body: AzureVerifyBody):
     if not azure_sso_active():
         return JSONResponse({"ok": False, "error": "SSO nicht aktiv"}, status_code=400)
     try:
-        claims = admin_auth.verify_azure_id_token(body.token)
+        # Blockierender JWKS-Abruf -> Thread, nicht im Event-Loop
+        claims = await asyncio.to_thread(admin_auth.verify_azure_id_token, body.token)
     except Exception as e:
         logger.warning("Azure id_token-Verify abgelehnt: %s", e)
         return JSONResponse({"ok": False, "error": "Token ungueltig"}, status_code=401)
@@ -521,7 +556,7 @@ async def azure_verify(request: Request, body: AzureVerifyBody):
     # Rollen-Gate: wenn GRAPH_REQUIRED_ROLE gesetzt ist, darf sich nur anmelden
     # wer diese App-Rolle im roles-Claim hat. Leer => kein Gate. Die Softshelf-
     # Rolle (admin/operator/viewer/messages) pflegt der Admin im Benutzer-Tab
-    # (seit v2.11); neue SSO-User starten als viewer.
+    # (seit v2.11); neue SSO-User starten mit der Rolle messages.
     from config import get_settings
     required = (get_settings().graph_required_role or "").strip()
     if required:
@@ -1005,7 +1040,7 @@ async def create_user(body: UserCreateRequest):
 
 
 @router.patch("/admin/api/users/{user_id}", dependencies=[Depends(_require_admin)])
-async def update_user(user_id: int, body: UserUpdateRequest):
+async def update_user(user_id: int, body: UserUpdateRequest, request: Request):
     user = await database.get_admin_user_by_id(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User nicht gefunden")
@@ -1028,6 +1063,11 @@ async def update_user(user_id: int, body: UserUpdateRequest):
     # Bei deaktivieren: alle bestehenden Sessions des Users wegwerfen
     if body.is_active is False:
         await database.delete_user_sessions(user_id)
+    elif body.password:
+        # Passwort zurueckgesetzt: alte Sessions (evtl. gestohlene Cookies)
+        # ungueltig machen — die eigene laufende Session bleibt bestehen.
+        await database.delete_user_sessions(
+            user_id, keep_token=request.cookies.get(admin_auth.SESSION_COOKIE))
     updated = await database.get_admin_user_by_id(user_id)
     return _public_user(updated)
 
@@ -1153,10 +1193,14 @@ def _public_invitation(inv: dict, request: Request | None = None) -> dict:
     }
 
 
-@router.get("/admin/api/invitations", dependencies=[Depends(_require_admin)])
-async def list_invitations(request: Request):
+@router.get("/admin/api/invitations")
+async def list_invitations(request: Request, user: dict = Depends(_require_admin)):
+    """Liste der Einladungen. Den Link (mit Token) sieht nur ein Admin in der
+    Browser-Session: wer eine offene Admin-Einladung liest, kann sie annehmen
+    — fuer viewer/operator oder ein read-Token waere das ein Weg zum Admin."""
     rows = await database.list_invitations()
-    return [_public_invitation(r, request) for r in rows]
+    reveal = _is_admin_browser_session(request, user)
+    return [_public_invitation(r, request if reveal else None) for r in rows]
 
 
 @router.post("/admin/api/invitations", dependencies=[Depends(_require_admin)])
@@ -3624,6 +3668,9 @@ async def get_action_log_entry(log_id: int):
     entry = await database.get_action_log_detail(log_id)
     if not entry:
         raise HTTPException(status_code=404, detail="Eintrag nicht gefunden")
+    # job_id ist das Geheimnis fuer Skript-Abruf und Callback des Agents —
+    # gehoert nicht in die Admin-Oberflaeche (auch Betrachter sehen das Log).
+    entry.pop("job_id", None)
     return entry
 
 
@@ -6725,12 +6772,10 @@ async def _run_build_async(
             }
             if icon_b64:
                 payload["icon_ico_b64"] = icon_b64
-            # Shared-Secret-Auth zum Builder (abgeleitet aus SECRET_KEY,
-            # der Builder bekommt denselben Wert via Compose-Env).
-            import hashlib as _hashlib
-            _auth = _hashlib.sha256(
-                f"softshelf-build:{get_settings().secret_key}".encode("utf-8")
-            ).hexdigest()
+            # Shared-Secret-Auth zum Builder (BUILD_SHARED_SECRET bzw.
+            # SECRET_KEY, der Builder bekommt denselben Wert via Compose-Env).
+            from config import build_auth_token
+            _auth = build_auth_token()
             r = await c.post(
                 f"{builder_url}/build", json=payload,
                 headers={"X-Build-Auth": _auth},
@@ -6838,9 +6883,19 @@ async def _do_client_update(
 
     nonce = __import__("secrets").token_hex(4)
     setup_url = f"{proxy_url}/download/{slug}-setup.exe"
-    # $args ist in PowerShell eine automatische Variable → $sargs
+    # Soll-Pruefsumme des Setups aus dem Build: das Setup laeuft als SYSTEM,
+    # ohne Vergleich koennte es auf dem Weg (http://) ausgetauscht werden.
+    setup_sha = str(current.get("setup_sha") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", setup_sha):
+        setup_sha = ""
+    # $args ist in PowerShell eine automatische Variable → $sargs.
+    # $env:TEMP ist unter SYSTEM der geschuetzte Auftragsordner (siehe
+    # routes.install._PS_SECURE_WORKDIR): Setup.exe darf nicht direkt aus
+    # C:\Windows\Temp starten, dort koennen Benutzer EXEs/DLLs ablegen, die
+    # es aus seinem eigenen Verzeichnis nachladen wuerde.
     inner = f"""$slug   = '{slug}'
 $tmp    = "$env:TEMP\\$slug-setup-{nonce}.exe"
+$wantSha = '{setup_sha}'
 $url    = '{_ps_quote(setup_url)}'
 $base   = '{_ps_quote(proxy_url)}'
 $secret = '{_ps_quote(reg_secret)}'
@@ -6853,6 +6908,13 @@ _sfProgress 'Lade Setup herunter'
 if ($LASTEXITCODE -ne 0) {{ throw "download failed (curl exit=$LASTEXITCODE)" }}
 $size = (Get-Item $tmp -ErrorAction SilentlyContinue).Length
 if (-not $size -or $size -lt 1000000) {{ throw "downloaded file too small ($size bytes)" }}
+if ($wantSha) {{
+    $gotSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLower()
+    if ($gotSha -ne $wantSha) {{
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "Setup-Pruefsumme stimmt nicht (erwartet $wantSha, erhalten $gotSha)"
+    }}
+}}
 
 # Tray erst nach erfolgreichem Download beenden — vorher waere er bei
 # einem Download-Fehler grundlos weg
@@ -6909,7 +6971,6 @@ if (-not $ok) {{
         "ok": True,
         "agent_id": agent_id,
         "target_version": target_version,
-        "job_id": job_id,
         "log_id": log_id,
         "status": "started",
     }
@@ -7360,6 +7421,74 @@ class WorkflowStep(BaseModel):
             raise ValueError("on_failure muss abort, skip oder retry:N sein")
         return v
 
+    @model_validator(mode="after")
+    def _check_payload(self):
+        self.payload = _validate_step_payload(self.type, self.payload or {})
+        self.label = (self.label or "")[:200]
+        self.timeout = max(30, min(int(self.timeout or 3600), 7 * 86400))
+        return self
+
+
+def _wf_int(p: dict, key: str, lo: int, hi: int, default: int) -> int:
+    v = p.get(key, default)
+    if v is None or v == "":
+        v = default
+    if isinstance(v, bool):
+        raise ValueError(f"{key} muss eine Zahl sein")
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} muss eine Zahl sein")
+    if n < lo or n > hi:
+        raise ValueError(f"{key} muss zwischen {lo} und {hi} liegen")
+    return n
+
+
+def _wf_str(p: dict, key: str, max_len: int) -> str | None:
+    v = p.get(key)
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError(f"{key} muss Text sein")
+    if len(v) > max_len:
+        raise ValueError(f"{key} ist zu lang (max. {max_len} Zeichen)")
+    return v
+
+
+def _validate_step_payload(step_type: str, p: dict) -> dict:
+    """Prueft den Payload eines Workflow-Steps typgerecht und verwirft
+    unbekannte Schluessel. Der Payload landet spaeter in PowerShell-Code,
+    Kiosk-Dialogen und Admin-HTML, darf also nur erwartete Typen tragen."""
+    if not isinstance(p, dict):
+        raise ValueError("payload muss ein Objekt sein")
+    out: dict = {}
+    if step_type == "install":
+        name = _wf_str(p, "package_name", 200)
+        if name is not None:
+            out["package_name"] = name
+        pin = _wf_str(p, "version_pin", 100)
+        if pin:
+            out["version_pin"] = pin
+        dn = _wf_str(p, "display_name", 200)
+        if dn:
+            out["display_name"] = dn
+    elif step_type == "script":
+        code = _wf_str(p, "code", 200_000)
+        out["code"] = code or ""
+        out["timeout"] = _wf_int(p, "timeout", 30, 3600, 120)
+        for key in ("script_name", "name"):
+            v = _wf_str(p, key, 200)
+            if v:
+                out[key] = v
+    elif step_type == "reboot":
+        out["countdown"] = _wf_int(p, "countdown", 60, 86400, 300)
+        out["max_deferrals"] = _wf_int(p, "max_deferrals", 0, 10, 3)
+        out["force_after_hours"] = _wf_int(p, "force_after_hours", 1, 72, 8)
+        msg = _wf_str(p, "message", 500)
+        if msg is not None:
+            out["message"] = msg
+    return out
+
 
 class WorkflowBody(BaseModel):
     name: str = Field(min_length=1, max_length=100)
@@ -7598,6 +7727,19 @@ async def get_agent_workflow_runs(agent_id: str, limit: int = Query(default=20, 
     if not _AGENT_ID_RE.fullmatch(agent_id):
         raise HTTPException(status_code=400, detail="Ungueltige Agent-ID")
     rows = await database.get_workflow_runs_for_agent(agent_id, limit=limit)
+    # job_id im step_state (Reboot-Callback) ist ein Agent-Geheimnis
+    for r in rows:
+        st = r.get("step_state")
+        if isinstance(st, str) and "job_id" in st:
+            try:
+                d = json.loads(st)
+                if isinstance(d, dict):
+                    d.pop("job_id", None)
+                    r["step_state"] = json.dumps(d)
+            except ValueError:
+                r["step_state"] = None
+        elif isinstance(st, dict):
+            st.pop("job_id", None)
     return rows
 
 

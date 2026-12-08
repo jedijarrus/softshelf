@@ -106,8 +106,21 @@ class _PooledHttp:
 
 
 def _get_windows_user() -> str:
-    """Aktuell eingeloggter Windows-User (DOMAIN\\User oder User)."""
+    """Benutzername des Prozess-Tokens (wie %USERNAME%, ohne Domaene).
+
+    Bewusst nicht die Umgebungsvariable: die setzt jeder Benutzer selbst.
+    Gleiches Format wie bisher, damit Quittungen pro Benutzer erhalten
+    bleiben."""
     import os
+    try:
+        import ctypes
+        from ctypes import wintypes
+        size = wintypes.DWORD(257)
+        buf = ctypes.create_unicode_buffer(257)
+        if ctypes.windll.advapi32.GetUserNameW(buf, ctypes.byref(size)) and buf.value:
+            return buf.value
+    except Exception:
+        pass
     try:
         return os.environ.get("USERNAME") or os.environ.get("USER") or os.getlogin()
     except Exception:

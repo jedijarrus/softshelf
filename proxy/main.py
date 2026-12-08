@@ -32,8 +32,10 @@ from auth import verify_download_token
 from config import RUNTIME_KEYS, get_settings, runtime_int, runtime_value
 from middleware.audit_logger import audit_log_middleware
 from middleware.csrf import csrf_middleware
+from middleware.body_limit import BodyLimitMiddleware
+from middleware.security_headers import SecurityHeadersMiddleware
 from middleware.rate_limit import rate_limit_middleware
-from middleware.rate_limit import is_trusted_peer as _is_trusted_peer
+from middleware.rate_limit import client_ip as _resolved_client_ip
 from routes import packages, install, admin, register, workflows_kiosk, health
 from routes import messages_admin, messages_kiosk
 import messages as _messages
@@ -121,7 +123,10 @@ async def _winget_enrichment_job():
 
 async def _action_log_cleanup_job():
     try:
-        count = await database.cleanup_action_logs(days=30)
+        # Gleiche Aufbewahrung wie Audit-/Install-Log (Einstellung
+        # log_retention_days), nicht fest 30 Tage.
+        days = await runtime_int("log_retention_days") or 90
+        count = await database.cleanup_action_logs(days=days)
         if count:
             logger.info("action_log cleanup: %d Eintraege entfernt", count)
     except Exception as e:
@@ -151,7 +156,10 @@ async def _action_log_cleanup_job():
                 "completed_at = datetime('now') "
                 "WHERE status IN ('pending', 'running') "
                 "AND workflow_run_id IS NULL "
-                "AND created_at < datetime('now', '-4 hours')"
+                # Ab Start der Zustellung zaehlen, nicht ab Einreihen: ein
+                # tagelang wartender Eintrag darf kurz nach dem Start nicht
+                # sofort als haengend gelten.
+                "AND COALESCE(claimed_at, created_at) < datetime('now', '-4 hours')"
             )
             if res.rowcount:
                 logger.info("action_log stuck cleanup: %d Eintraege als error markiert", res.rowcount)
@@ -185,11 +193,23 @@ async def _rollout_auto_start_tick():
         # Leere Phasen laufen no-op durch und werden vom Auto-Advance-Tick
         # weitergeschaltet — wichtig damit der Admin trotzdem den
         # Phasen-Fortschritt im UI sieht.
+        latest = await database.get_rollout_latest_per_package()
         for p in candidates:
             if p["name"] in active:
                 continue  # Rollout laeuft bereits
             ptype = p.get("type") or "choco"
             target_version = await resolve_target_version(p)
+            # Vom Admin abgebrochener Rollout derselben Zielversion: nicht
+            # eine Minute spaeter wieder automatisch starten. Erst eine neue
+            # Version (oder ein manueller Start) beginnt wieder bei Phase 1.
+            last = latest.get(p["name"])
+            if last and last.get("status") == "cancelled":
+                last_tv = last.get("target_version")
+                if last_tv == target_version or (
+                    last_tv and target_version
+                    and winget_catalog.versions_equivalent(last_tv, target_version)
+                ):
+                    continue
             # has_updates: per-agent-scan ODER semver-outdated gegen target.
             # Ohne target_version kein Auto-Start (sonst pushen wir leere
             # Rollouts hinterher).
@@ -277,8 +297,6 @@ async def _rollout_auto_advance_tick():
         from routes.admin import _stage_to_ring_filter
 
         rollouts = await database.list_rollouts(status="active", limit=500)
-        # Fehler-Liste einmal laden, dann pro Rollout filtern
-        all_fleet_errors = await database.get_fleet_errors(limit=500)
         for r in rollouts:
             pkg_row = await database.get_package(r["package_name"])
             if not pkg_row:
@@ -320,15 +338,17 @@ async def _rollout_auto_advance_tick():
             if la > threshold:
                 continue
 
-            # Fehler-Anteil berechnen (aus vorab geladener Liste filtern)
-            err_for_pkg = [e for e in all_fleet_errors
-                           if e.get("last_action_package") == r["package_name"]]
+            # Fehler-Anteil: Geraete mit offenem Fehler fuer dieses Paket seit
+            # Rollout-Start (aus action_log, siehe count_rollout_error_agents)
+            n_err = await database.count_rollout_error_agents(
+                r["package_name"], r.get("created_at") or la_raw,
+            )
             stage = phase_stage.get(r["current_phase"])
             agents_in_stage = await database.get_agents_by_ring(
                 _stage_to_ring_filter(stage)
             ) if stage else []
             total_agents = len(agents_in_stage) or 1
-            err_pct = (len(err_for_pkg) * 100) // total_agents
+            err_pct = (n_err * 100) // total_agents
 
             if max_err_pct > 0:
                 # Nur blocken wenn Schwelle ueberschritten
@@ -341,11 +361,11 @@ async def _rollout_auto_advance_tick():
                     continue
             else:
                 # max_err_pct = 0: schon ein einziger Fehler blockt
-                if err_for_pkg:
+                if n_err:
                     logger.info(
                         "auto-advance skip rollout %s (paket=%s): "
                         "%d offene Fehler (max_error_pct=0)",
-                        r["id"], r["package_name"], len(err_for_pkg),
+                        r["id"], r["package_name"], n_err,
                     )
                     continue
 
@@ -510,34 +530,43 @@ async def lifespan(app: FastAPI):
     await _seed_settings_from_env()
     await admin_auth.ensure_bootstrap_admin()
     try:
-        days = await runtime_int("log_retention_days")
+        days = await runtime_int("log_retention_days") or 90
         await database.cleanup_old_logs(days)
         await database.cleanup_expired_sessions()
     except Exception as e:
         logger.warning("Cleanup fehlgeschlagen: %s", e)
-    # Stale action_log Eintraege aus vorherigem Container-Restart aufräumen.
+    # Offene action_log-Eintraege nach einem Container-Restart:
+    #   pending = belegt, aber noch nicht zugestellt → zurueck in die
+    #             Warteschlange, der Queue-Tick stellt neu zu
+    #   running = Zustellung lief schon; der Agent arbeitet ggf. weiter und
+    #             meldet sich per Callback. Nicht anfassen — kommt nichts,
+    #             greift der Watchdog (action_running_timeout_min).
     # Workflow-Eintraege ausnehmen — die werden von recover_after_restart() behandelt.
     try:
         async with database._db() as db:
             res = await db.execute(
-                "UPDATE action_log SET status = 'error', "
-                "error_summary = 'Container-Restart waehrend Ausfuehrung', "
-                "completed_at = datetime('now') "
-                "WHERE status IN ('pending', 'running') "
-                "AND workflow_run_id IS NULL"
+                "UPDATE action_log SET status = 'queued', job_id = NULL, "
+                "claimed_at = NULL, queue_reason = 'restart' "
+                "WHERE status = 'pending' AND workflow_run_id IS NULL "
+                "AND completed_at IS NULL"
             )
             if res.rowcount:
-                logger.info("Stale action_log: %d Eintraege als error markiert", res.rowcount)
+                logger.info("Startup: %d nicht zugestellte Eintraege zurueck in die Warteschlange",
+                            res.rowcount)
             await db.commit()
     except Exception as e:
-        logger.warning("action_log stale cleanup: %s", e)
+        logger.warning("action_log restart requeue: %s", e)
     os.makedirs(DOWNLOADS_DIR, exist_ok=True)
-    # Scripts-Dir fuer Script-Delivery anlegen + alte Scripts aufraeumen
+    # Scripts-Dir fuer Script-Delivery anlegen + alte Scripts aufraeumen.
+    # Nur alte Dateien: ein Agent, dem der Bootstrap kurz vor dem Neustart
+    # zugestellt wurde, laedt sein Skript evtl. erst jetzt.
     scripts_dir = os.path.join(os.path.dirname(__file__), "data", "scripts")
     os.makedirs(scripts_dir, exist_ok=True)
     try:
         import glob
-        stale = glob.glob(os.path.join(scripts_dir, "*.ps1"))
+        cutoff = time.time() - 4 * 3600
+        stale = [f for f in glob.glob(os.path.join(scripts_dir, "*.ps1"))
+                 if os.path.getmtime(f) < cutoff]
         for f in stale:
             os.remove(f)
         if stale:
@@ -574,7 +603,7 @@ async def lifespan(app: FastAPI):
         coalesce=True,
         misfire_grace_time=3600,
     )
-    # Naechtlicher Cleanup: action_log Eintraege aelter 30 Tage entfernen
+    # Naechtlicher Cleanup: action_log Eintraege aelter log_retention_days entfernen
     scheduler.add_job(
         _action_log_cleanup_job,
         CronTrigger(hour=3, minute=30),
@@ -693,6 +722,7 @@ app = FastAPI(
     version=VERSION,
     docs_url=None,
     redoc_url=None,
+    openapi_url=None,
     lifespan=lifespan,
 )
 
@@ -700,6 +730,9 @@ app = FastAPI(
 app.add_middleware(BaseHTTPMiddleware, dispatch=csrf_middleware)
 app.add_middleware(BaseHTTPMiddleware, dispatch=rate_limit_middleware)
 app.add_middleware(BaseHTTPMiddleware, dispatch=audit_log_middleware)
+# Body-Limit ganz aussen: greift, bevor irgendetwas den Body liest
+app.add_middleware(BodyLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 app.include_router(packages.router, prefix="/api/v1")
 app.include_router(install.router,  prefix="/api/v1")
@@ -880,21 +913,13 @@ _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 def _landing_client_ip(request: Request) -> str:
-    """Echte Client-IP fuer Landing-Endpoints. XFF wird NUR akzeptiert wenn
-    der TCP-Peer in der Trusted-Proxy-Liste steht (loopback/lokaler Reverse-
-    Proxy). Sonst trivial spoofbar.
-
-    Trusted-Liste wird aus middleware.rate_limit.is_trusted_peer uebernommen,
-    damit Rate-Limit + Landing dieselbe Definition haben.
-    """
-    peer = request.client.host if request.client else ""
-    if _is_trusted_peer(peer):
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            first = xff.split(",")[0].strip()
-            if first:
-                return first
-    return peer
+    """Echte Client-IP fuer Landing-Endpoints — dieselbe Aufloesung wie das
+    Rate-Limit (middleware.rate_limit.client_ip): XFF nur von Trusted-Proxies
+    und dort das RECHTESTE Element. Das linkeste setzt der Client selbst;
+    damit liessen sich Hostname/Status beliebiger interner IPs abfragen und
+    'Kiosk Install' auf fremden Rechnern ausloesen."""
+    ip = _resolved_client_ip(request)
+    return "" if ip == "unknown" else ip
 
 
 async def _resolve_caller_agent(request: Request) -> tuple[dict | None, str | None]:
@@ -1207,6 +1232,23 @@ async def _verified_agent_from_bearer(request: Request) -> str | None:
     return agent_id
 
 
+def _reboot_step_pending(run: dict) -> bool:
+    """True, wenn der Run gerade auf einem Neustart-Schritt steht, dessen
+    Dialog aussteht. Ohne die Pruefung koennte ein veralteter oder selbst
+    gebauter Aufruf mitten in einem Install-/Script-Schritt einen Neustart
+    ausloesen oder dessen Deadline per Verschieben hinauszoegern."""
+    import json as _json
+    try:
+        steps = _json.loads(run.get("step_snapshot") or "[]")
+        idx = int(run.get("current_step") or 0)
+        if not (0 <= idx < len(steps)) or steps[idx].get("type") != "reboot":
+            return False
+        state = _json.loads(run.get("step_state") or "{}")
+    except Exception:
+        return False
+    return bool(state.get("reboot_pending")) and not state.get("reboot_triggered")
+
+
 @app.post("/api/v1/workflow/reboot-now/{run_id}")
 async def workflow_reboot_now(run_id: int, request: Request):
     """Client bestaetigt sofortigen Reboot. Triggert shutdown auf Agent via Tactical."""
@@ -1219,6 +1261,8 @@ async def workflow_reboot_now(run_id: int, request: Request):
     # Nur wenn Run noch aktiv ist — cancelled/completed/timed_out = kein Reboot
     if run["status"] != "running":
         return {"ok": False, "reason": f"Run ist {run['status']}, kein Reboot"}
+    if not _reboot_step_pending(run):
+        return {"ok": False, "reason": "Kein Neustart ausstehend"}
     # Nicht blind neu starten: laeuft gerade eine Installation, wartet der
     # Neustart darauf (sonst reisst er sie ab). request_reboot startet sofort,
     # wenn der Installer-Slot frei ist.
@@ -1241,6 +1285,8 @@ async def workflow_defer_reboot(run_id: int, request: Request):
         raise HTTPException(status_code=404)
     if run["status"] != "running":
         return {"ok": False, "reason": f"Run ist {run['status']}"}
+    if not _reboot_step_pending(run):
+        return {"ok": False, "reason": "Kein Neustart ausstehend"}
     import json as _json
     state = _json.loads(run.get("step_state") or "{}")
     # max_deferrals serverseitig durchsetzen — sonst kann der User unbegrenzt
@@ -1258,6 +1304,9 @@ async def workflow_defer_reboot(run_id: int, request: Request):
         datetime.now(timezone.utc) + timedelta(seconds=defer_seconds)
     ).strftime("%Y-%m-%d %H:%M:%S")
     state["deferred_until"] = new_deadline
+    # Countdown startet nach dem Verschieben neu (siehe
+    # database.get_pending_actions_for_agent)
+    state.pop("countdown_deadline", None)
     # step_deadline_at MITschieben: check_timeouts force-rebootet rein nach
     # der Deadline — ohne Verschiebung wuerde der Rechner trotz "Verschieben"
     # nach force_after_hours zwangs-neugestartet.

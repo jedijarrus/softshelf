@@ -1,0 +1,14 @@
+# Build-Context ist das Repo-Root (docker-compose.yml: context: .).
+# Laufzeitdaten und Secrets gehoeren nicht in den Context: data/ enthaelt
+# die SQLite-DB und hochgeladene Pakete, .env die Secrets.
+.git
+.env
+*.env
+data/
+downloads/
+logs/
+**/__pycache__
+**/*.pyc
+.pytest_cache/
+.venv/
+venv/

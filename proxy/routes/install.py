@@ -17,10 +17,11 @@ wird ein targeted Re-Scan getriggert damit der Kiosk-State sofort frisch ist.
 import asyncio
 import logging
 import re
+import hashlib as _hashlib
 import secrets as _secrets
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 import choco_scanner
 import database
@@ -99,10 +100,22 @@ async def _deliver_command_bg(
 
     # Bootstrap senden — fire-and-forget
     try:
-        await get_rmm_client().run_command(
+        out = await get_rmm_client().run_command(
             agent_id, cmd, shell="powershell", timeout=60,
             run_as_user=run_as_user,
         )
+        if _BOOTSTRAP_HASH_FAIL in str(out or ""):
+            # Das geladene Skript war nicht das erzeugte (Bootstrap hat es
+            # verworfen) — kein Callback zu erwarten, also sofort Fehler.
+            logger.warning(
+                "%s %s: Skript-Pruefsumme falsch auf %s — %s",
+                pkg_type, action, hostname, display_name,
+            )
+            if log_id:
+                await _fail_delivery_log(
+                    log_id, "Skript-Pruefsumme stimmt nicht — Skript nicht ausgefuehrt",
+                )
+            return
         suffix = " (run_as_user)" if run_as_user else ""
         logger.info("%s %s delivered%s: %s auf %s", pkg_type, action, suffix, display_name, hostname)
     except httpx.ReadTimeout:
@@ -222,6 +235,25 @@ async def _kiosk_guard(agent_id: str, pkg: dict, action: str) -> None:
             status_code=403,
             detail="Dieses Paket kann über den Kiosk nicht deinstalliert werden.",
         )
+    hidden = int(pkg.get("hidden_in_kiosk") or 0)
+    if action in ("install", "upgrade") and (hidden == 1 or pkg.get("staged_rollout")):
+        # "Nur wenn installiert" und Staged-Rollout haengen am Zustand des
+        # Geraets: dieselbe Sicht wie die Kiosk-Paketliste verwenden, damit
+        # der Server nichts zulaesst, was der Kiosk nicht anbietet.
+        from routes.packages import list_packages
+        try:
+            visible = await list_packages({"agent_id": agent_id})
+        except HTTPException:
+            visible = []
+        view = next((p for p in visible if p.name == pkg["name"]), None)
+        if view is None:
+            raise HTTPException(status_code=404, detail="Paket nicht freigegeben")
+        if ((action == "upgrade" or view.installed) and pkg.get("staged_rollout")
+                and not view.update_available):
+            raise HTTPException(
+                status_code=403,
+                detail="Das Update für dieses Paket ist für dieses Gerät noch nicht freigegeben.",
+            )
     if await database.count_open_actions(agent_id) >= KIOSK_MAX_OPEN_ACTIONS:
         raise HTTPException(
             status_code=429,
@@ -271,9 +303,16 @@ async def _public_proxy_url() -> str:
     return f"http://{cfg.host}:{cfg.port}"
 
 
+_PS_SQUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def _ps_quote(s: str) -> str:
-    """Escape für PowerShell-Single-Quoted-Strings: ' → ''"""
-    return s.replace("'", "''")
+    """Escape fuer PowerShell-Single-Quoted-Strings. PowerShell beendet einen
+    '...'-String auch an den typografischen Apostrophen U+2018/2019/201A/201B
+    — jedes dieser Zeichen wird deshalb verdoppelt, nicht nur das ASCII-'."""
+    for q in _PS_SQUOTES:
+        s = s.replace(q, q + q)
+    return s
 
 
 def _ps_arg_array(args_str: str) -> str:
@@ -284,8 +323,13 @@ def _ps_arg_array(args_str: str) -> str:
 
 def _ps_registry_check(detection_name: str) -> str:
     """PS-Snippet (kompakt): setzt $sfInstalled und $sfInstalledVersion."""
-    # PS -like Wildcards escapen: [ ] ? sind Meta-Chars
-    det = _ps_quote(detection_name).replace("[", "``[").replace("]", "``]").replace("?", "``?")
+    # PS -like Wildcards escapen: ` [ ] ? sind Meta-Chars ('*' bleibt bewusst
+    # Wildcard, Erkennungsnamen nutzen ihn). Im '...'-String ist der Backtick
+    # literal, -like braucht genau EINEN davor (zwei hiessen "literaler
+    # Backtick", die Klammer bliebe Wildcard).
+    det = _ps_quote(detection_name)
+    for ch in ("`", "[", "]", "?"):
+        det = det.replace(ch, "`" + ch)
     # HKCU mitscannen: per-user MSIs landen dort. Wenn das Skript als SYSTEM
     # laeuft, gehoert HKCU zu SYSTEM (idR leer) — kein Schaden. Wenn das
     # Skript als User laeuft (run_as_user=True), zeigt HKCU dessen Hive und
@@ -327,6 +371,9 @@ async def _build_install_command(pkg: dict, agent_id: str) -> str:
       - archive (zip) → Expand-Archive, Start-Process <entry_point>
     """
     sha = pkg["sha256"]
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", sha or ""):
+        raise HTTPException(status_code=500, detail="Paket ohne gueltige Pruefsumme")
+    sha_ps = sha.upper()
     filename = pkg["filename"] or f"{sha}.bin"
     ext = filename.rsplit(".", 1)[-1].lower()
     install_args = pkg.get("install_args") or ""
@@ -396,7 +443,8 @@ async def _build_install_command(pkg: dict, agent_id: str) -> str:
             if args_array:
                 ps_args += f", {args_array}"
             args_line = (
-                f"$proc = Start-Process -FilePath powershell.exe "
+                r"$proc = Start-Process -FilePath (Join-Path $env:SystemRoot "
+                r"'System32\WindowsPowerShell\v1.0\powershell.exe') "
                 f"-ArgumentList {ps_args} "
                 f"-WorkingDirectory $workDir -PassThru -WindowStyle Hidden"
             )
@@ -417,6 +465,7 @@ async def _build_install_command(pkg: dict, agent_id: str) -> str:
             f"$extPath = Join-Path $env:TEMP 'kiosk_install_{nonce}'\n",
             "_sfProgress 'Download laeuft...'\n",
             f"_sfDownload '{url_quoted}' $zipPath\n",
+            f"_sfVerify $zipPath '{sha_ps}'\n",
             "_sfProgress 'Download abgeschlossen, entpacke...'\n",
             # .NET ZipFile statt Expand-Archive — wirft nicht bei -LiteralPath
             # auf PS 5.1.26100 (Win11 24H2). Ziel-Dir vorher leeren.
@@ -431,7 +480,7 @@ async def _build_install_command(pkg: dict, agent_id: str) -> str:
             "if (-not (Test-Path -LiteralPath $exe)) {\n",
             "    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue\n",
             "    Remove-Item $extPath -Recurse -Force -ErrorAction SilentlyContinue\n",
-            f'    _sfProgress "FEHLER: Entry-Point nicht gefunden: {ep_quoted}"\n',
+            f"    _sfProgress ('FEHLER: Entry-Point nicht gefunden: ' + '{ep_quoted}')\n",
             '    cmd /c "exit 1"\n',
             "}\n",
             # Split-Path -LiteralPath -Parent wirft auf PS 5.1.26100 (Win11 24H2)
@@ -470,7 +519,7 @@ async def _build_install_command(pkg: dict, agent_id: str) -> str:
         arg_items = ["'/i'", tmp_var] + extra + [f"'/l*v'", "$logFile"]
         args_line = ", ".join(arg_items)
         install_line = (
-            f"$proc = Start-Process -FilePath msiexec "
+            r"$proc = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\msiexec.exe') "
             f"-ArgumentList {args_line} "
             f"-PassThru -WindowStyle Hidden"
         )
@@ -506,6 +555,7 @@ Remove-Item $logFile -Force -ErrorAction SilentlyContinue"""
         (log_var + "\n") if log_var else "",
         "_sfProgress 'Download laeuft...'\n",
         f"_sfDownload '{url_quoted}' {tmp_var}\n",
+        f"_sfVerify {tmp_var} '{sha_ps}'\n",
         f"_sfProgress \"Download abgeschlossen ($([math]::Round((Get-Item {tmp_var}).Length/1MB,1)) MB)\"\n",
         install_line + "\n",
         "_sfProgress 'Installer gestartet...'\n",
@@ -540,9 +590,9 @@ def _build_uninstall_command(
       3. Event-Log Query (MsiInstaller Events)
       4. Post-Check: Registry → wirklich weg?
     """
-    safe = uninstall_cmd.replace("'", "''")
+    safe = _ps_quote(uninstall_cmd)
     timeout_ms = timeout_s * 1000
-    det = (detection_name or "").replace("'", "''")
+    det = _ps_quote(detection_name or "")
 
     pre_check = ""
     event_log = ""
@@ -571,7 +621,7 @@ def _build_uninstall_command(
         else:
             missing = "_sfProgress \"FEHLER: Uninstaller fehlt ($sfUnExe)\";cmd /c \"exit 2\"\n"
         pre_check = (
-            "$sfUnExe = [Environment]::ExpandEnvironmentVariables('" + un_exe.replace("'", "''") + "')\n"
+            "$sfUnExe = [Environment]::ExpandEnvironmentVariables('" + _ps_quote(un_exe) + "')\n"
             "$sfRun = Test-Path -LiteralPath $sfUnExe\n"
             "if(-not $sfRun){\n" + missing + "}\n"
             "if($sfRun){\n"
@@ -659,34 +709,38 @@ function Ensure-VCLibsInPath {
     $env:PATH = "$env:PATH;$($vcDir.FullName)"
 }
 function Find-WingetExe {
-    # App-Alias (...\AppData\Local\Microsoft\WindowsApps\winget.exe) nur aus dem
-    # eigenen Profil: Steht der Alias-Ordner eines Benutzers im Maschinen-PATH,
-    # findet Get-Command ihn auch unter SYSTEM, starten laesst er sich dort aber
-    # nicht ("Das System kann auf die Datei nicht zugreifen").
-    $own = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { '' }
-    $cmd = Get-Command winget -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and ($cmd.Source -notmatch '\\AppData\\Local\\Microsoft\\WindowsApps\\' -or $cmd.Source -eq $own)) {
-        return $cmd.Source
-    }
-    if ($own -and (Test-Path -LiteralPath $own)) { return $own }
+    # Feste Orte zuerst, PATH zuletzt: Das Ergebnis laeuft als SYSTEM, ein
+    # PATH-Treffer koennte aus einem fuer Benutzer beschreibbaren Ordner im
+    # Maschinen-PATH stammen (winget.bat/.exe untergeschoben).
     $base = 'C:\Program Files\WindowsApps'
-    if (-not (Test-Path -LiteralPath $base)) { return $null }
-    $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue `
-        | Where-Object { $_.Name -like 'Microsoft.DesktopAppInstaller_*_x64__*' } `
-        | Sort-Object Name -Descending
-    foreach ($d in $dirs) {
-        $exe = Join-Path $d.FullName 'winget.exe'
-        if (Test-Path -LiteralPath $exe) {
-            Ensure-VCLibsInPath
-            if ($env:PATH -notlike "*$($d.FullName)*") {
-                $mp2 = [Environment]::GetEnvironmentVariable('PATH', 'Machine')
-                if ($mp2 -notlike "*$($d.FullName)*") {
-                    [Environment]::SetEnvironmentVariable('PATH', "$mp2;$($d.FullName)", 'Machine')
+    if (Test-Path -LiteralPath $base) {
+        $dirs = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue `
+            | Where-Object { $_.Name -like 'Microsoft.DesktopAppInstaller_*_x64__*' } `
+            | Sort-Object { try { [version](($_.Name -split '_')[1]) } catch { [version]'0.0' } } -Descending
+        foreach ($d in $dirs) {
+            $exe = Join-Path $d.FullName 'winget.exe'
+            if (Test-Path -LiteralPath $exe) {
+                Ensure-VCLibsInPath
+                if ($env:PATH -notlike "*$($d.FullName)*") {
+                    $mp2 = [Environment]::GetEnvironmentVariable('PATH', 'Machine')
+                    if ($mp2 -notlike "*$($d.FullName)*") {
+                        [Environment]::SetEnvironmentVariable('PATH', "$mp2;$($d.FullName)", 'Machine')
+                    }
+                    $env:PATH = "$env:PATH;$($d.FullName)"
                 }
-                $env:PATH = "$env:PATH;$($d.FullName)"
+                return $exe
             }
-            return $exe
         }
+    }
+    # App-Alias (...\AppData\Local\Microsoft\WindowsApps\winget.exe) nur aus dem
+    # eigenen Profil (Benutzerkontext; SYSTEM darf WindowsApps lesen, ein
+    # Benutzer nicht): Steht der Alias-Ordner eines anderen Benutzers im
+    # Maschinen-PATH, laesst er sich unter SYSTEM nicht starten.
+    $own = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { '' }
+    if ($own -and (Test-Path -LiteralPath $own)) { return $own }
+    $cmd = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.Source -notmatch '\\AppData\\Local\\Microsoft\\WindowsApps\\') {
+        return $cmd.Source
     }
     return $null
 }
@@ -756,8 +810,8 @@ async def _build_plugin_install_command(pkg: dict, agent_id: str) -> str:
             status_code=500,
             detail=f"Plugin-Datei {filename!r} passt nicht zu Host {host.label} ({host.accepted_ext})",
         )
-    if not sha:
-        raise HTTPException(status_code=500, detail="Plugin ohne sha256")
+    if not sha or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+        raise HTTPException(status_code=500, detail="Plugin ohne gueltige sha256")
 
     token = create_download_token(sha, agent_id)
     base_url = await _public_proxy_url()
@@ -770,8 +824,8 @@ async def _build_plugin_install_command(pkg: dict, agent_id: str) -> str:
 
     # plugin_folder + host.label landen in PowerShell single-quoted literals.
     # Defense-in-depth: jedes ' verdoppeln, sonst Syntax-Break / Injection.
-    pf_quoted = "'" + plugin_folder.replace("'", "''") + "'"
-    label_safe = host.label.replace("'", "''")
+    pf_quoted = "'" + _ps_quote(plugin_folder) + "'"
+    label_safe = _ps_quote(host.label)
 
     # Plugin-Datei wird mit ihrer Original-Endung gespeichert damit der
     # host-Snippet ($downloadPath -like '*.zip') korrekt switched.
@@ -790,6 +844,7 @@ async def _build_plugin_install_command(pkg: dict, agent_id: str) -> str:
         f"$downloadPath = Join-Path $env:TEMP 'sf_plugin_{nonce}{ext}'",
         "_sfProgress 'Download laeuft...'",
         f"_sfDownload '{url_quoted}' $downloadPath",
+        f"_sfVerify $downloadPath '{sha.upper()}'",
         "_sfProgress 'Download abgeschlossen, installiere Plugin...'",
         host.ps_install,
         "Remove-Item $downloadPath -Force -ErrorAction SilentlyContinue",
@@ -809,8 +864,8 @@ def _build_plugin_uninstall_command(pkg: dict) -> str:
         raise HTTPException(status_code=500, detail=f"Unbekannter Plugin-Host: {host_id!r}")
     if not plugin_folder or not _PLUGIN_FOLDER_RE.fullmatch(plugin_folder):
         raise HTTPException(status_code=500, detail="Plugin ohne gueltigen plugin_folder")
-    pf_quoted = "'" + plugin_folder.replace("'", "''") + "'"
-    label_safe = host.label.replace("'", "''")
+    pf_quoted = "'" + _ps_quote(plugin_folder) + "'"
+    label_safe = _ps_quote(host.label)
     process_csv = plugin_hosts.host_process_csv(host)
     process_check_block = _build_process_check_block(process_csv) if process_csv else ""
     return "\n".join([
@@ -916,6 +971,47 @@ def client_script_tag(job_id: str) -> str:
     """Dateiname des Skripts auf dem Client. Leitet sich aus der job_id ab,
     damit 'Beenden' im Admin-UI die Prozesse dieses Auftrags wiederfindet."""
     return f"sf_{job_id[:16]}.ps1"
+
+
+# Ausgabe des Bootstraps, wenn das geladene Skript nicht zur Pruefsumme passt.
+_BOOTSTRAP_HASH_FAIL = "Skript-Pruefsumme stimmt nicht, nicht ausgefuehrt"
+
+# Laeuft das Skript als SYSTEM, landet alles, was es ablegt und startet
+# (Installer, entpackte Archive, Setup.exe, Workflow-Skripte), in einem
+# eigenen Ordner, den nur SYSTEM und Administratoren lesen/schreiben duerfen.
+# Direkt in C:\Windows\Temp duerfen normale Benutzer Dateien anlegen: eine
+# dort hinterlegte DLL (DLL-Suchreihenfolge: zuerst das EXE-Verzeichnis) oder
+# eine vorab angelegte Skriptdatei mit bekanntem Namen liefe sonst als SYSTEM.
+# TEMP/TMP zeigen danach auf den Ordner, damit auch Installer, die sich selbst
+# nach %TEMP% entpacken, dort landen. Ordner aelter als 2 Tage werden beim
+# naechsten Auftrag entfernt (nur eigene: Besitzer SYSTEM) — nicht am Ende des
+# Auftrags, weil abgekoppelte Installer (Self-Extractor) noch laufen koennen.
+_PS_SECURE_WORKDIR = r"""
+$_sfWork = $null
+if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18') {
+    $_sfTmpRoot = Join-Path $env:SystemRoot 'Temp'
+    foreach ($_sfOld in @(Get-ChildItem -LiteralPath $_sfTmpRoot -Directory -Filter 'sf-job-*' -ErrorAction SilentlyContinue)) {
+        try {
+            if ($_sfOld.LastWriteTime -lt (Get-Date).AddDays(-2) -and
+                (Get-Acl -LiteralPath $_sfOld.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') {
+                [IO.Directory]::Delete($_sfOld.FullName, $true)
+            }
+        } catch {}
+    }
+    $_sfDs = New-Object Security.AccessControl.DirectorySecurity
+    $_sfDs.SetAccessRuleProtection($true, $false)
+    foreach ($_sfSid in @('S-1-5-18', 'S-1-5-32-544')) {
+        $_sfDs.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier($_sfSid)), 'FullControl',
+            'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    $_sfWorkPath = Join-Path $_sfTmpRoot ('sf-job-' + [guid]::NewGuid().ToString('N'))
+    if (Test-Path -LiteralPath $_sfWorkPath) { throw 'Arbeitsordner existiert bereits' }
+    $_sfWork = ([IO.Directory]::CreateDirectory($_sfWorkPath, $_sfDs)).FullName
+    $env:TEMP = $_sfWork
+    $env:TMP = $_sfWork
+}
+"""
 
 
 _PS_KILL_JOB = r"""
@@ -1123,7 +1219,7 @@ def _build_winget_command(
 
     winget Exit-Codes die wir als Erfolg werten:
       0           → ok
-      -1978335212 → bereits installiert
+      -1978335212 → nicht installiert (upgrade/uninstall; bei install Fehler)
       -1978335189 → kein Upgrade verfügbar
     """
     if action not in ("install", "upgrade", "uninstall"):
@@ -1193,7 +1289,7 @@ def _build_winget_command(
     if action == "uninstall" and display_name:
         # PS-Single-Quote-Escape: ' -> ''. Laenge clampen damit injizierter
         # PS-Code nicht aus dem String ausbricht.
-        safe_dn = display_name.replace("'", "''")[:120]
+        safe_dn = _ps_quote(display_name[:120])
         uninstall_fallback_block = f"""
 # ARP-Fallback fuer NSIS/MSI-Uninstaller die winget unter SYSTEM nicht
 # silent durchbekommt.
@@ -1202,10 +1298,14 @@ $arpKeys = @(
     'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
     'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
 )
+# Nur der Name selbst oder Name + Version/Architektur-Zusatz, z. B.
+# "Mozilla Firefox (x64 de)" oder "7-Zip 24.08" — nicht jedes Programm mit
+# gleichem Praefix ("Java" darf "JavaFX SDK" nicht deinstallieren).
+$dnRx = '^' + [regex]::Escape($dn) + '(\\s*[\\(\\[]|\\s+v?\\d|\\s+(x64|x86|64-bit|32-bit)\\b|\\s*$)'
 $remaining = @()
 foreach ($k in $arpKeys) {{
     Get-ItemProperty $k -ErrorAction SilentlyContinue |
-        Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dn) }} |
+        Where-Object {{ $_.DisplayName -and ($_.DisplayName -match $dnRx) }} |
         ForEach-Object {{ $remaining += $_ }}
 }}
 if ($remaining.Count -gt 0) {{
@@ -1313,8 +1413,8 @@ if ($remaining.Count -gt 0) {{
     # in PowerShell evaluiert; Admin hat ihn bewusst gesetzt.
     uninstall_override_block = ""
     if action == "uninstall" and display_name and uninstall_override:
-        safe_dn2 = display_name.replace("'", "''")[:120]
-        safe_override = uninstall_override.replace("'", "''")[:500]
+        safe_dn2 = _ps_quote(display_name[:120])
+        safe_override = _ps_quote(uninstall_override[:500])
         uninstall_override_block = f"""
 $dnOv = '{safe_dn2}'
 $stillThere = $false
@@ -1349,7 +1449,7 @@ if ($stillThere) {{
     # action_log als success geloggt wird, obwohl die Software noch da ist.
     final_uninstall_check = ""
     if action == "uninstall" and display_name:
-        safe_dn3 = display_name.replace("'", "''")[:120]
+        safe_dn3 = _ps_quote(display_name[:120])
         final_uninstall_check = f"""
 $dnFinal = '{safe_dn3}'
 $restCount = 0
@@ -1369,7 +1469,7 @@ if ($restCount -gt 0) {{
     # bleibt es beim Fehler und der Server versucht es im Benutzerkontext.
     not_installed_block = ""
     if action == "uninstall" and display_name:
-        safe_dn4 = display_name.replace("'", "''")[:120]
+        safe_dn4 = _ps_quote(display_name[:120])
         not_installed_block = f"""
 if ($sfWingetExit -eq {_WINGET_NO_INSTALLED_PACKAGE}) {{
     $dnNi = '{safe_dn4}'
@@ -1386,7 +1486,7 @@ if ($sfWingetExit -eq {_WINGET_NO_INSTALLED_PACKAGE}) {{
 }}
 """
 
-    safe_app = (display_name or "").replace("'", "''")[:120]
+    safe_app = _ps_quote((display_name or "")[:120])
     return f"""$ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 {_PS_FIND_WINGET}
@@ -1557,7 +1657,9 @@ _CUSTOM_SUCCESS_CODES = {0, 1641, 3010}
 
 # winget exit codes die als "ist eigentlich Erfolg" gewertet werden:
 #   0           - normaler Erfolg
-#   -1978335212 - schon installiert / kein anwendbarer Installer
+#   -1978335212 - kein (installiertes) Paket gefunden: bei upgrade/uninstall
+#                 "nicht installiert"; bei install = ID nicht in der Quelle,
+#                 dort in receive_callback als Fehler reklassifiziert
 #   -1978335189 - kein Upgrade verfügbar (= bereits aktuell)
 _WINGET_SUCCESS_CODES = {0, -1978335212, -1978335189}
 
@@ -1790,12 +1892,18 @@ def _build_choco_command(
     return f"""$ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 {process_check_block}
+# Feste Orte zuerst, PATH zuletzt (Ergebnis laeuft als SYSTEM).
 $choco = $null
-$cmd = Get-Command choco -ErrorAction SilentlyContinue
-if ($cmd) {{ $choco = $cmd.Source }}
+$chocoCands = @()
+$chocoRoot = [Environment]::GetEnvironmentVariable('ChocolateyInstall', 'Machine')
+if ($chocoRoot) {{ $chocoCands += (Join-Path $chocoRoot 'bin\\choco.exe') }}
+$chocoCands += 'C:\\ProgramData\\chocolatey\\bin\\choco.exe'
+foreach ($c in $chocoCands) {{
+    if (-not $choco -and (Test-Path -LiteralPath $c)) {{ $choco = $c }}
+}}
 if (-not $choco) {{
-    $candidate = 'C:\\ProgramData\\chocolatey\\bin\\choco.exe'
-    if (Test-Path -LiteralPath $candidate) {{ $choco = $candidate }}
+    $cmd = Get-Command choco.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) {{ $choco = $cmd.Source }}
 }}
 if (-not $choco) {{
     _sfProgress "choco ist nicht installiert (Chocolatey fehlt auf dem Agent)"
@@ -1819,6 +1927,7 @@ _QUEUE_REASON_TEXT = {
     "dispatch_error": "Zustellung wird wiederholt",
     "client_build_missing": "Update noch nicht bereit",
     "client_update_throttle": "Wartet auf freien Update-Platz",
+    "restart": "Wird gleich erneut gestartet",
 }
 
 
@@ -2288,7 +2397,7 @@ def _ext_managed_cfg_ps(ext_id: str, managed_cfg: dict) -> str:
         elif isinstance(v, int):
             lines.append(f'  New-ItemProperty -Path $pol -Name "{k}" -Value {int(v)} -PropertyType DWord -Force | Out-Null')
         else:
-            safe = str(v).replace("'", "''")
+            safe = _ps_quote(str(v))
             lines.append(f"  New-ItemProperty -Path $pol -Name \"{k}\" -Value '{safe}' -PropertyType String -Force | Out-Null")
     return "\n".join(lines)
 
@@ -2397,7 +2506,7 @@ def _build_winget_downgrade_command(
         display_name=display_name,
         timeout_s=timeout_s,
     )
-    safe_ver = version.replace("'", "''")[:50]
+    safe_ver = _ps_quote(version[:50])
     return (
         "_sfProgress 'Downgrade Schritt 1/2: aktuelle Version entfernen...'\n"
         + uninstall_part
@@ -2904,11 +3013,28 @@ import os as _os
 _SCRIPTS_DIR = _os.path.join(_os.path.dirname(_os.path.dirname(__file__)), "data", "scripts")
 
 
+_CALLBACK_OUTPUT_MAX = 512 * 1024
+_CALLBACK_OUTPUT_HEAD = 64 * 1024
+
+
 class CallbackPayload(BaseModel):
     exit_code: int = 0
     output: str = ""
     success: bool | str = True  # True/False oder "skipped"
     final: bool = True  # False = Progress-Update, True = Endergebnis
+
+    @field_validator("output", mode="before")
+    @classmethod
+    def _clip_output(cls, v):
+        # Sehr lange Installer-Logs kappen: Anfang + Ende behalten (Fehler
+        # stehen meist am Ende, die Soft-Error-Erkennung braucht beides).
+        if v is None:
+            return ""
+        if isinstance(v, str) and len(v) > _CALLBACK_OUTPUT_MAX:
+            tail = _CALLBACK_OUTPUT_MAX - _CALLBACK_OUTPUT_HEAD
+            return (v[:_CALLBACK_OUTPUT_HEAD]
+                    + "\n[... Ausgabe gekuerzt ...]\n" + v[-tail:])
+        return v
 
 
 @router.post("/callback/{job_id}")
@@ -2961,20 +3087,50 @@ async def receive_callback(job_id: str, body: CallbackPayload):
         if pkg_type == "choco" and ec not in _CHOCO_SUCCESS_CODES:
             status = "error"
             error_summary = _with_output_lines(body.output, f"choco beendete mit ExitCode {ec}")
+        elif (pkg_type == "winget" and ec == _WINGET_NO_INSTALLED_PACKAGE
+              and entry["action"] in ("install", "reinstall", "downgrade")
+              and "already installed" not in (body.output or "").lower()):
+            # 0x8A150014 heisst bei install "kein Paket gefunden" (ID nicht in
+            # der Quelle) — kein Erfolg. Nur bei uninstall/upgrade bedeutet
+            # derselbe Code "nicht installiert", das behandeln die Retry-Pfade.
+            status = "error"
+            error_summary = _with_output_lines(
+                body.output, f"winget fand das Paket nicht in der Quelle (ExitCode {ec})")
         elif pkg_type == "winget" and ec not in _WINGET_SUCCESS_CODES:
             status = "error"
             error_summary = _with_output_lines(body.output, f"winget beendete mit ExitCode {ec}")
         elif pkg_type == "custom" and ec not in _CUSTOM_SUCCESS_CODES:
             # Abweichender Exit-Code, aber Post-Verify findet das Produkt:
-            # - 1603 bei already-installed (MSI)
+            # - Produkt war VORHER nicht da → Installation hat gegriffen
             # - 129 = manche Hersteller-Setups: "erfolgreich, Neustart
             #   erforderlich" (Reboot-Manager plant OnReboot-Arbeit)
-            # - sonst nur, wenn das Produkt VORHER nicht da war — ein
-            #   gescheitertes Update ueber eine alte Version bleibt Fehler.
+            # - 1603 bei schon installiertem Produkt (MSI already-installed)
+            #   nur, wenn danach eine andere Version dasteht oder die
+            #   Zielversion — sonst findet Post-Verify bloss die alte
+            #   Version eines gescheiterten Updates.
             out = body.output or ""
             verified = "Post-Verify: OK" in out
             was_installed = "Pre-Check: Bereits installiert" in out
-            if verified and (ec in (1603, 129) or not was_installed):
+            ok = False
+            if verified and not was_installed:
+                ok = True
+            elif verified and ec in (1603, 129):
+                m_pre = re.search(r"Pre-Check: Bereits installiert \(Version: ([^)\r\n]*)\)", out)
+                m_post = re.search(r"Post-Verify: OK \(Version: ([^)\r\n]*)\)", out)
+                pre_v = (m_pre.group(1).strip() if m_pre else "")
+                post_v = (m_post.group(1).strip() if m_post else "")
+                changed = bool(post_v) and pre_v != post_v
+                target_v = ""
+                try:
+                    cur_ver = await database.get_current_package_version(entry["package_name"])
+                    target_v = ((cur_ver or {}).get("version_label") or "").strip()
+                except Exception:
+                    pass
+                import winget_catalog as _wcat
+                at_target = bool(post_v and target_v
+                                 and _wcat.versions_equivalent(post_v, target_v))
+                ok = ec == 129 or changed or at_target
+            if ok:
                 pass  # success bleibt
             else:
                 status = "error"
@@ -3150,6 +3306,12 @@ async def receive_callback(job_id: str, body: CallbackPayload):
                 await database.update_action_log_status(retry_lid, "running")
                 retry_scheduled = True
                 logger.info("winget per-user retry delivered: %s", winget_id)
+            except httpx.ReadTimeout:
+                # Wie im Hauptpfad: Antwort kam nicht rechtzeitig, der Befehl
+                # ist aber in aller Regel raus — der Callback des Retrys folgt.
+                await database.update_action_log_status(retry_lid, "running")
+                retry_scheduled = True
+                logger.info("winget per-user retry delivered (async): %s", winget_id)
             except Exception as e:
                 logger.warning("winget per-user retry failed: %s", e)
                 await database.complete_action_log(retry_lid, "error", error_summary=str(e)[:300])
@@ -3199,6 +3361,10 @@ async def receive_callback(job_id: str, body: CallbackPayload):
                 await database.update_action_log_status(retry_lid, "running")
                 retry_scheduled = True
                 logger.info("winget per-user uninstall retry delivered: %s", winget_id)
+            except httpx.ReadTimeout:
+                await database.update_action_log_status(retry_lid, "running")
+                retry_scheduled = True
+                logger.info("winget per-user uninstall retry delivered (async): %s", winget_id)
             except Exception as e:
                 logger.warning("winget per-user uninstall retry failed: %s", e)
                 await database.complete_action_log(retry_lid, "error", error_summary=str(e)[:300])
@@ -3488,9 +3654,19 @@ async def _build_script_and_bootstrap(inner_script: str, job_id: str, skip_final
         "        Start-BitsTransfer -Source $url -Destination $dest -Priority Foreground\n"
         "    }\n"
         "}\n"
+        # Geladene Dateien gegen die Soll-Pruefsumme pruefen, bevor sie als
+        # SYSTEM laufen (Schutz gegen Austausch auf dem Weg, z. B. bei http://).
+        "function _sfVerify($path, $want) {\n"
+        "    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash\n"
+        "    if ($got -ne $want) {\n"
+        "        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue\n"
+        "        throw \"Pruefsumme der Datei stimmt nicht (erwartet $want, erhalten $got)\"\n"
+        "    }\n"
+        "}\n"
         "\n"
         "_sfProgress 'Command gestartet'\n"
         "try {\n"
+        + _PS_SECURE_WORKDIR +
         # Dot-gesourcter Block: ein 'return' im inneren Skript (Prozess-Check,
         # Plugin-Host fehlt) beendet nur diesen Block statt des ganzen Skripts,
         # der finale Callback laeuft trotzdem. Variablen bleiben im Skript-Scope.
@@ -3545,11 +3721,20 @@ async def _build_script_and_bootstrap(inner_script: str, job_id: str, skip_final
             "}\n"
         )
     script_content = header + inner_script + footer
+    # Mit BOM: powershell.exe 5.1 liest -File ohne BOM als ANSI (cp1252).
+    # Dann wuerden aus UTF-8-Bytes von Umlauten/Akzenten typografische
+    # Anfuehrungszeichen (0x91/0x92/0x82), die PowerShell als ' wertet und
+    # die einen Single-Quoted-String vorzeitig beenden.
+    script_bytes = script_content.encode("utf-8-sig")
+    script_sha = _hashlib.sha256(script_bytes).hexdigest().upper()
     script_path = _os.path.join(_SCRIPTS_DIR, f"{job_id}.ps1")
-    with open(script_path, "w", encoding="utf-8") as f:
-        f.write(script_content)
+    with open(script_path, "wb") as f:
+        f.write(script_bytes)
 
-    # Bootstrap-Command (~250 Bytes) — wird inline via Tactical gesendet
+    # Bootstrap-Command (~500 Bytes) — wird inline via Tactical gesendet.
+    # Pruefsumme: das Skript kommt per HTTP(S) vom Proxy, der Bootstrap ueber
+    # den RMM-Kanal. Ohne den Vergleich koennte ein Angreifer auf dem Weg
+    # (z. B. bei http://) ein eigenes Skript unterschieben, das als SYSTEM laeuft.
     script_url_safe = _ps_quote(script_url)
     bootstrap = (
         f"Set-ExecutionPolicy Bypass -Scope Process -Force\n"
@@ -3561,7 +3746,13 @@ async def _build_script_and_bootstrap(inner_script: str, job_id: str, skip_final
         f"}} catch {{\n"
         f"    Start-BitsTransfer -Source '{script_url_safe}' -Destination $f -Priority Foreground\n"
         f"}}\n"
-        f"Start-Process powershell -ArgumentList '-ExecutionPolicy Bypass -File', $f -WindowStyle Hidden\n"
+        f"if ((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash -ne '{script_sha}') {{\n"
+        f"    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\n"
+        f"    Write-Output '{_BOOTSTRAP_HASH_FAIL}'\n"
+        f"    exit 1\n"
+        f"}}\n"
+        f"Start-Process (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') "
+        f"-ArgumentList ('-ExecutionPolicy Bypass -File \"' + $f + '\"') -WindowStyle Hidden\n"
         f"Write-Output 'Script gestartet'\n"
     )
     return bootstrap
