@@ -1294,18 +1294,27 @@ def _build_winget_command(
 # ARP-Fallback fuer NSIS/MSI-Uninstaller die winget unter SYSTEM nicht
 # silent durchbekommt.
 $dn = '{safe_dn}'
+$sfArpFallbackRan = $false
+# HKCU ist unter SYSTEM das Profil des SYSTEM-Kontos: dort registrieren sich
+# Burn-Bundles (Python) und per-user Installer, die unter SYSTEM liefen.
 $arpKeys = @(
     'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
-    'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+    'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+    'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
 )
 # Nur der Name selbst oder Name + Version/Architektur-Zusatz, z. B.
 # "Mozilla Firefox (x64 de)" oder "7-Zip 24.08" — nicht jedes Programm mit
-# gleichem Praefix ("Java" darf "JavaFX SDK" nicht deinstallieren).
-$dnRx = '^' + [regex]::Escape($dn) + '(\\s*[\\(\\[]|\\s+v?\\d|\\s+(x64|x86|64-bit|32-bit)\\b|\\s*$)'
+# gleichem Praefix ("Java" darf "JavaFX SDK" nicht deinstallieren). Endet der
+# Name auf eine Ziffer, gilt auch eine Versions-Fortsetzung ("Python 3.9" →
+# "Python 3.9.13 (64-bit)").
+$dnVer = if ($dn -match '\\d$') {{ '|\\.\\d' }} else {{ '' }}
+$dnRx = '^' + [regex]::Escape($dn) + '(\\s*[\\(\\[]|\\s+v?\\d|\\s+(x64|x86|64-bit|32-bit)\\b|\\s*$' + $dnVer + ')'
 $remaining = @()
 foreach ($k in $arpKeys) {{
+    # SystemComponent=1: versteckte Teil-Pakete eines Bundles (Python Core
+    # Interpreter, pip …) — die raeumt der Uninstaller des Bundles mit ab.
     Get-ItemProperty $k -ErrorAction SilentlyContinue |
-        Where-Object {{ $_.DisplayName -and ($_.DisplayName -match $dnRx) }} |
+        Where-Object {{ $_.DisplayName -and ($_.DisplayName -match $dnRx) -and $_.SystemComponent -ne 1 }} |
         ForEach-Object {{ $remaining += $_ }}
 }}
 if ($remaining.Count -gt 0) {{
@@ -1315,9 +1324,13 @@ if ($remaining.Count -gt 0) {{
         if (-not $cmd) {{ continue }}
         $isMsi = $cmd -match 'MsiExec(\\.exe)?\\s+/[IX]'
         $isInno = $cmd -match 'unins\\d+\\.exe'
+        # Burn-Bundle (WiX, z. B. Python): Setup-Kopie im Package Cache mit /uninstall
+        $isBurn = $cmd -match '(?i)Package Cache.+\\.exe"?\\s+/uninstall'
         if (-not $r.QuietUninstallString) {{
             if ($isMsi) {{
                 $cmd = ($cmd -replace '/I\\{{', '/X{{') + ' /quiet /norestart'
+            }} elseif ($isBurn) {{
+                $cmd = $cmd + ' /quiet /norestart'
             }} elseif ($isInno) {{
                 $cmd = $cmd + ' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
             }} else {{
@@ -1346,12 +1359,24 @@ if ($remaining.Count -gt 0) {{
             }} else {{
                 $exe = $cmd; $argStr = ''
             }}
+            # 32-Bit-Setups, die unter SYSTEM liefen, tragen den Pfad unter
+            # System32\\config\\systemprofile ein, die Datei liegt durch die
+            # WOW64-Umleitung aber unter SysWOW64. winget (64 Bit) findet sie
+            # deshalb nicht („0x800401f5 Application not found").
+            if (-not (Test-Path -LiteralPath $exe) -and $exe -match '(?i)\\\\system32\\\\config\\\\systemprofile\\\\') {{
+                $wowExe = $exe -replace '(?i)\\\\system32\\\\config\\\\systemprofile\\\\', '\\SysWOW64\\config\\systemprofile\\'
+                if (Test-Path -LiteralPath $wowExe) {{
+                    _sfProgress "Uninstaller liegt im 32-Bit-Profil des SYSTEM-Kontos: $wowExe"
+                    $exe = $wowExe
+                }}
+            }}
             if ($argStr) {{
                 $p = Start-Process -FilePath $exe -ArgumentList $argStr -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
             }} else {{
                 $p = Start-Process -FilePath $exe -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
             }}
             $arpExit = $p.ExitCode
+            $sfArpFallbackRan = $true
             _sfProgress "ARP exit: $arpExit"
         }} catch {{
             _sfProgress "ARP Uninstaller-Fehler: $_"
@@ -1459,6 +1484,10 @@ foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall
 if ($restCount -gt 0) {{
     _sfProgress "FEHLER: Uninstall unvollstaendig, $restCount ARP-Eintrag(e) noch vorhanden (winget false-success?)"
     cmd /c "exit 1603"
+}} elseif ($sfArpFallbackRan -and $sfWingetExit -ne 0) {{
+    # winget scheiterte, der ARP-Fallback hat das Programm aber entfernt
+    _sfProgress "ARP-Fallback hat das Programm entfernt (winget-Fehler $sfWingetExit uebergangen)"
+    cmd /c "exit 0"
 }}
 """
 
@@ -1482,6 +1511,32 @@ if ($sfWingetExit -eq {_WINGET_NO_INSTALLED_PACKAGE}) {{
         cmd /c "exit 0"
     }} else {{
         _sfProgress ('Noch in der Softwareliste: ' + (@($sfLeft | ForEach-Object {{ $_.DisplayName }} | Select-Object -Unique) -join ', '))
+    }}
+}}
+"""
+
+    # Install/Upgrade unter SYSTEM: landet ein Programm nur im Profil des
+    # SYSTEM-Kontos (per-user Installer unter SYSTEM, ARP in dessen HKCU, ohne
+    # Gegenstueck in HKLM), sieht es kein Benutzer — die Verknuepfungen zeigen
+    # ins Leere, Upgrades mit --scope machine finden es nicht. Nicht still als
+    # Erfolg durchgehen lassen. Python-Bundles registrieren sich zwar auch dort,
+    # haben ihre Komponenten aber in HKLM und gelten deshalb als ok.
+    system_profile_check = ""
+    if action in ("install", "upgrade") and display_name and not is_msstore:
+        safe_dn5 = _ps_quote(display_name[:120])
+        system_profile_check = f"""
+if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) {{
+    $dnSp = '{safe_dn5}'
+    $spSys = @(Get-ItemProperty 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnSp) }})
+    if ($spSys.Count -gt 0) {{
+        $spMachine = 0
+        foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')) {{
+            $spMachine += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnSp) }}).Count
+        }}
+        if ($spMachine -eq 0) {{
+            _sfProgress ('SOFTSHELF_SYSTEM_PROFILE: ' + (@($spSys | ForEach-Object {{ $_.DisplayName + ' ' + $_.DisplayVersion }}) -join ', ') + ' ist nur im Profil des SYSTEM-Kontos installiert')
+            cmd /c "exit 1"
+        }}
     }}
 }}
 """
@@ -1518,6 +1573,7 @@ exit $LASTEXITCODE
 '@
     _sfRunWinget $sfwRunner $wingetExe ($sfwRunner + '.out') {int(timeout_s)} '{safe_app}'
     $sfWingetExit = $LASTEXITCODE
+    {system_profile_check}
     {uninstall_fallback_block}
     {uninstall_override_block}
     {final_uninstall_check}
@@ -3096,6 +3152,33 @@ async def receive_callback(job_id: str, body: CallbackPayload):
             status = "error"
             error_summary = _with_output_lines(
                 body.output, f"winget fand das Paket nicht in der Quelle (ExitCode {ec})")
+        elif (pkg_type == "winget" and ec == _WINGET_NO_INSTALLED_PACKAGE
+              and entry["action"] in ("upgrade", "uninstall")
+              and "for upgrade" not in (body.output or "").lower()):
+            # „Kein installiertes Paket gefunden" ist bei upgrade/uninstall nie
+            # ein Erfolg (ist ein Programm wirklich weg, meldet der Uninstall-
+            # Pfad das selbst mit Exit 0). Nach Exit-Code statt nach Text, weil
+            # winget im Benutzerkontext deutsch ausgibt — der Text-Treffer
+            # griff dort nicht und der Retry landete als „Erfolg" im Log.
+            # Die Retry-Pfade weiter unten haengen an status == "error".
+            import json as _json
+            try:
+                _is_retry = bool(_json.loads(entry.get("metadata") or "{}").get("is_retry"))
+            except Exception:
+                _is_retry = False
+            status = "error"
+            error_summary = _with_output_lines(
+                body.output,
+                "winget findet das Paket auch im Benutzerkontext nicht als installiert"
+                if _is_retry else
+                "winget findet das Paket nicht als installiert (vermutlich per-user "
+                "Install, den SYSTEM nicht sieht)")
+        elif pkg_type == "winget" and "softshelf_system_profile:" in (body.output or "").lower():
+            status = "error"
+            error_summary = _with_output_lines(
+                body.output,
+                "Das Programm ist nur im Profil des SYSTEM-Kontos installiert und fuer "
+                "Benutzer nicht nutzbar. Deinstallieren und neu installieren.")
         elif pkg_type == "winget" and ec not in _WINGET_SUCCESS_CODES:
             status = "error"
             error_summary = _with_output_lines(body.output, f"winget beendete mit ExitCode {ec}")

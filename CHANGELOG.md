@@ -71,6 +71,24 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **winget: „kein installiertes Paket gefunden“ landete als Erfolg im Log.**
+  Upgrade und Deinstallation werden bei Exit `-1978335212` jetzt nach
+  Exit-Code als Fehler gewertet, nicht mehr nach dem englischen Text. Der
+  zweite Versuch im Benutzerkontext gibt deutsch aus und lief deshalb als
+  „Erfolg“ durch, obwohl nichts passiert war.
+- **winget: Programme, die nur im Profil des SYSTEM-Kontos liegen.** Landet
+  eine Installation oder ein Update unter SYSTEM nur im eigenen Profil des
+  SYSTEM-Kontos (Eintrag in dessen HKCU, keiner in HKLM), meldet die Aktion
+  das jetzt als Fehler. Kein Benutzer kann so ein Programm starten, und
+  Updates mit `--scope machine` finden es nicht.
+- **winget-Deinstallation: Uninstaller im 32-Bit-SYSTEM-Profil.** 32-Bit-
+  Setups, die unter SYSTEM liefen (z. B. Burn-Bundles), tragen ihren
+  Uninstaller unter `System32\config\systemprofile` ein, die Datei liegt
+  durch die WOW64-Umleitung aber unter `SysWOW64`. winget scheiterte mit
+  `0x800401f5`. Der ARP-Fallback sucht jetzt auch in HKCU, probiert den
+  SysWOW64-Pfad, startet Burn-Bundles mit `/quiet` und überspringt deren
+  versteckte Teil-Pakete. Räumt der Fallback alles ab, endet die Aktion als
+  Erfolg statt mit dem winget-Fehler.
 - **Tray 2.10.1: leeres Mitteilungsfenster, das sich nicht schließen ließ.**
   Die Tray-EXE entpackte sich nach `%TEMP%\_MEI…`. Bei Trays, die tagelang
   liefen, löschte die Windows-Speicheroptimierung dort die nicht geöffneten
