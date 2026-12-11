@@ -835,8 +835,8 @@ Alle mit `max_instances=1, coalesce=True`.
 - `PATCH /agents/{id}/ring`, `POST /agents/{id}/revoke`, `/ban`, `/unban`, `DELETE /agents/{id}` — admin-only
 
 **Windows-Updates (Stand aus dem RMM):**
-- `GET /winupdates` — pro Agent offene Updates nach Schweregrad, fehlgeschlagene, letzte Installation, `needs_reboot`/RMM-Status (60-s-Cache der Agent-Liste), `permission` ok|missing|unknown; pro Agent `policy`, `last_slot`, `next_slot`, `missed`; `policies` = Agents mit gleicher Patch-Einstellung zusammengefasst (Anzahl, verpasst, nächster Termin)
-- `GET /winupdates/by-update` — offene Updates nach KB gruppiert, mit `approved` (auf wie vielen Agents freigegeben)
+- `GET /winupdates` — pro Agent offene (= freigegebene, nicht installierte) Updates nach Schweregrad, `pending` = noch nicht freigegebene, fehlgeschlagene, letzte Installation, `needs_reboot`/RMM-Status (60-s-Cache der Agent-Liste), `permission` ok|missing|unknown; pro Agent `policy`, `last_slot`, `next_slot`, `missed`; `policies` = Agents mit gleicher Patch-Einstellung zusammengefasst (Anzahl, verpasst, nächster Termin)
+- `GET /winupdates/by-update` — nach KB gruppiert: `agents`/`hosts` = freigegeben und nicht installiert, `pending`/`pending_hosts` = gefunden, noch nicht freigegeben
 - `GET /winupdates/agent/{id}` — alle Updates eines Agents, `schedule` (Patch-Einstellung, Termine, verpasst)
 - `POST /winupdates/sync`, `POST /winupdates/agent/{id}/sync` — Abgleich *(operator OK)*
 - `POST /winupdates/agent/{id}/scan`, `/install` — im RMM anstoßen, nur wenn dort online (sonst 409) *(operator OK)*

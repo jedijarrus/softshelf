@@ -20,8 +20,12 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
   Spalte „Nächster Termin“, „verpasst“ wenn beim letzten Termin schon
   freigegebene Updates offen waren und das RMM seitdem keine Installation
   angestoßen hat (Rechner war nicht online); dazu Filter „Termin verpasst“.
-  Die Ansicht nach Update zeigt, auf wie vielen Rechnern ein Update
-  freigegeben ist, das Agent-Detail die Einstellung und den nächsten Termin.
+  Das Agent-Detail zeigt die Einstellung und den nächsten Termin.
+  „Offen“ und „Fehlt auf“ zählen nur noch freigegebene, nicht installierte
+  Updates (nur die installiert das RMM); gefundene, noch nicht freigegebene
+  stehen grau daneben („noch nicht freigegeben“), in der Ansicht nach Update
+  in der neuen Spalte Freigabe, im aufgeklappten Rechner in einem eigenen
+  Abschnitt. „Installieren“ und „Alle installieren“ richten sich danach.
   Neue Spalten `agent_winupdates.approved_at`,
   `agent_winupdate_meta.patch_policy` / `rmm_installed_at` / `rmm_timezone`.
 - **Benutzer neben dem Rechnernamen.** Im Tab „Windows Updates“ steht hinter

@@ -5547,8 +5547,9 @@ async def _wu_agent_or_404(agent_id: str) -> dict:
 
 @router.get("/admin/api/winupdates", dependencies=[Depends(_require_admin)])
 async def winupdates_overview():
-    """Pro registriertem Agent: offene Windows-Updates (nach Schweregrad),
-    fehlgeschlagene, letzte Installation, Neustart noetig, RMM-Status."""
+    """Pro registriertem Agent: offene (= freigegebene, nicht installierte)
+    Windows-Updates nach Schweregrad, noch nicht freigegebene, fehlgeschlagene,
+    letzte Installation, Neustart noetig, RMM-Status."""
     rows = await database.get_winupdates_overview()
     flags = await _wu_flags()
     last = await database.get_winupdate_last_sync()
@@ -5559,7 +5560,7 @@ async def winupdates_overview():
     else:
         permission = "ok"
     totals = {"agents": len(rows), "agents_open": 0, "updates_open": 0,
-              "critical": 0, "failed": 0, "needs_reboot": 0, "missed": 0}
+              "critical": 0, "failed": 0, "needs_reboot": 0, "missed": 0, "pending": 0}
     # Freigabe-Regeln: Agents mit gleicher Patch-Einstellung zusammenfassen
     policies: dict[str, dict] = {}
     for r in rows:
@@ -5574,6 +5575,7 @@ async def winupdates_overview():
         if r["open"]:
             totals["agents_open"] += 1
         totals["updates_open"] += r["open"]
+        totals["pending"] += r["pending"]
         totals["critical"] += r["critical"]
         totals["failed"] += r["failed"]
         if r["needs_reboot"]:

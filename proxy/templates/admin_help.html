@@ -839,7 +839,7 @@
 <h3>Ansicht „Rechner“</h3>
 <ul>
   <li><b>Kacheln:</b> Rechner mit Updates, offene Updates, davon kritisch, Neustart nötig, fehlgeschlagen. Ein Klick setzt den passenden Filter.</li>
-  <li><b>Offen</b> heißt: nicht installiert und nicht ignoriert. Die Zahl wird nach Schweregrad aufgeteilt (kritisch, wichtig, sonstige). „offen laut RMM“ steht da, wenn Tactical freigegebene Updates meldet, der Abgleich aber noch keine Liste hat.</li>
+  <li><b>Offen</b> heißt: im RMM freigegeben und nicht installiert, denn nur solche Updates installiert Tactical. Die Zahl wird nach Schweregrad aufgeteilt (kritisch, wichtig, sonstige). Gefundene, aber noch nicht freigegebene Updates zählen nicht mit; sie stehen grau als „noch nicht freigegeben“ daneben und in der aufgeklappten Zeile in einem eigenen Abschnitt. „offen laut RMM“ steht da, wenn Tactical freigegebene Updates meldet, der Abgleich aber noch keine Liste hat.</li>
   <li><b>Letzte Installation</b> ist das jüngste Installationsdatum aus Tactical, in dessen Zeitzone. Tactical kennt das Datum nur für Updates, die es selbst installiert hat; was Windows Update auf eigene Faust installiert, steht ohne Datum in der Liste.</li>
   <li><b>Nächster Termin</b> ist der nächste Installationstermin laut Patch-Einstellung, oder „verpasst“ (siehe oben).</li>
   <li><b>Stand</b> zeigt den letzten Abgleich und eine zuletzt angestoßene Suche oder Installation.</li>
@@ -847,7 +847,7 @@
 </ul>
 
 <h3>Ansicht „Updates“</h3>
-<p>Dieselben offenen Updates nach KB gruppiert: auf wie vielen Rechnern ein Update fehlt, ob es dort schon freigegeben ist, auf wie vielen es fehlgeschlagen ist und welche Rechner es sind. Ein frisch gefundenes Update steht bis zum nächsten Freigabe-Lauf auf „noch nicht freigegeben“.</p>
+<p>Dieselben Updates nach KB gruppiert. <b>Fehlt auf</b> zählt die Rechner, auf denen das Update freigegeben und nicht installiert ist; die Spalte Rechner nennt sie, mit fehlgeschlagenen Installationen. Rechner, die das Update gefunden haben, auf denen es aber noch nicht freigegeben ist, stehen grau unter Freigabe („+ 3 noch nicht freigegeben“, die Namen im Tooltip). Ein frisch gefundenes Update ist bis zum nächsten Freigabe-Lauf nirgends freigegeben und steht dann ganz grau.</p>
 
 <h3>Suchen und Installieren</h3>
 <ul>

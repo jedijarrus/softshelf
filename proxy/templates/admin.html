@@ -1966,6 +1966,7 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
   gap: 12px; align-items: center; padding: 9px 16px; border-bottom: 1px solid var(--border); font-size: 12px;
 }
 .wu-kb-row:last-child { border-bottom: none; }
+.wu-kb-row.is-pending .wu-kb, .wu-kb-row.is-pending .wu-title { color: var(--fg-5); }
 .wu-kb-row.wu-head { padding: 9px 16px; }
 .wu-hosts { color: var(--fg-4); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 @media (max-width: 1100px) {
@@ -9768,7 +9769,8 @@ function _wuKpis(u) {
   const dash = '–';
   return `<div class="kpi-grid wu-kpis">
     ${card('open', 'Rechner mit Updates', withOpen, `von ${t.agents || 0} registrierten`, '')}
-    ${card('open', 'Offene Updates', noData && !t.updates_open ? dash : (t.updates_open || 0), 'nicht installiert, nicht ignoriert', '')}
+    ${card('open', 'Offene Updates', noData && !t.updates_open ? dash : (t.updates_open || 0),
+      'freigegeben, nicht installiert' + (t.pending ? ` · ${t.pending} noch nicht freigegeben` : ''), '')}
     ${card('critical', 'Kritisch', noData && !t.critical ? dash : (t.critical || 0), 'Schweregrad „Critical“', t.critical ? 'error' : '')}
     ${card('reboot', 'Neustart nötig', u.rmm_available ? (t.needs_reboot || 0) : dash, 'laut RMM', t.needs_reboot ? 'warn' : '')}
     ${card('failed', 'Fehlgeschlagen', noData && !t.failed ? dash : (t.failed || 0), 'letzte Installation gescheitert', t.failed ? 'error' : '')}
@@ -9795,6 +9797,7 @@ function _wuSevPills(r) {
   if (other > 0) p.push(`<span class="wu-pill">${other} sonstige</span>`);
   if (r.failed) p.push(`<span class="wu-pill fail">${r.failed} fehlgeschlagen</span>`);
   if (!r.open && r.patches_pending) p.push('<span class="wu-pill imp" title="Laut RMM sind freigegebene Updates offen">offen laut RMM</span>');
+  if (r.pending) p.push(`<span class="wu-muted" title="Gefunden, aber im RMM noch nicht freigegeben — zählt nicht als offen">${r.pending} noch nicht freigegeben</span>`);
   if (r.ignored) p.push(`<span class="wu-muted">${r.ignored} ignoriert</span>`);
   return p.join('') || '<span class="wu-muted">–</span>';
 }
@@ -9853,12 +9856,21 @@ function _wuUpdRow(x) {
   </div>`;
 }
 
+// Gefunden, aber noch nicht freigegeben. Doppelte Eintraege derselben KB
+// zaehlen nicht, wenn die KB schon freigegeben oder installiert ist.
+function _wuPendingList(ups) {
+  const key = x => x.kb || x.title || '';
+  const covered = new Set(ups.filter(x => x.installed || x.action === 'approve').map(key));
+  return ups.filter(x => !x.installed && x.action !== 'approve' && x.action !== 'ignore' && !covered.has(key(x)));
+}
+
 function _wuRenderUpdates(d, agentId) {
   if (!d) return '<div class="empty-mini">Lade…</div>';
   if (d._error) return '<div class="empty-mini">Konnte nicht geladen werden.</div>';
   const ups = d.updates || [];
   const meta = d.meta || {};
-  const open = ups.filter(x => !x.installed && x.action !== 'ignore');
+  const open = ups.filter(x => !x.installed && x.action === 'approve');
+  const pending = _wuPendingList(ups);
   const ignored = ups.filter(x => !x.installed && x.action === 'ignore');
   const installed = ups.filter(x => x.installed);
   let html = '';
@@ -9870,6 +9882,9 @@ function _wuRenderUpdates(d, agentId) {
     html += '<div class="empty-mini">Noch nicht abgeglichen.</div>';
   } else {
     html += '<div class="empty-mini">Keine offenen Updates.</div>';
+  }
+  if (pending.length) {
+    html += `<div class="wu-sub-head" title="Gefunden, im RMM noch nicht freigegeben — zählt nicht als offen">Noch nicht freigegeben (${pending.length})</div>` + pending.map(_wuUpdRow).join('');
   }
   if (ignored.length) {
     html += `<div class="wu-sub-head">Ignoriert (${ignored.length})</div>` + ignored.map(_wuUpdRow).join('');
@@ -9956,7 +9971,7 @@ function _wuRenderByKb() {
   const rows = _wuByKb.filter(x => !q
     || (x.kb || '').toLowerCase().includes(q)
     || (x.title || '').toLowerCase().includes(q)
-    || (x.hosts || []).some(h => h.toLowerCase().includes(q)));
+    || [...(x.hosts || []), ...(x.pending_hosts || [])].some(h => h.toLowerCase().includes(q)));
   if (!rows.length) {
     return bar + `<div class="wu-table"><div class="empty-mini">${_wuByKb.length ? 'Nichts gefunden.' : 'Keine offenen Updates.'}</div></div>`;
   }
@@ -9965,24 +9980,30 @@ function _wuRenderByKb() {
     const sevHtml = sev
       ? (sev[1] ? `<span class="wu-pill ${sev[1]}">${sev[0]}</span>` : `<span class="wu-muted">${sev[0]}</span>`)
       : '<span class="wu-muted">Sonstige</span>';
-    const hosts = (x.hosts || []).join(', ');
-    const appr = x.approved || 0;
-    const apprHtml = appr >= x.agents
+    // Fehlt auf = freigegeben und nicht installiert. Noch nicht freigegebene
+    // zaehlen nicht mit, sie stehen grau in der Spalte Freigabe.
+    const pend = x.pending || 0;
+    const pendHosts = (x.pending_hosts || []).join(', ');
+    const pendTip = 'Gefunden, im RMM noch nicht freigegeben (Freigabe beim nächsten Lauf, wenn die Einstellung den Schweregrad erlaubt): ' + pendHosts;
+    const apprHtml = !pend
       ? '<span class="wu-muted">freigegeben</span>'
-      : (appr ? `<span class="wu-muted">${appr} von ${x.agents} freigegeben</span>`
-              : '<span class="wu-muted" title="Das RMM gibt es beim nächsten Freigabe-Lauf frei, wenn die Einstellung den Schweregrad erlaubt">noch nicht freigegeben</span>');
-    return `<div class="wu-kb-row">
+      : `<span class="wu-muted" title="${esc(pendTip)}">${x.agents ? '+ ' : ''}${pend} noch nicht freigegeben</span>`;
+    const hosts = (x.hosts || []).join(', ');
+    const hostsHtml = x.agents
+      ? esc(hosts)
+      : '<span class="wu-muted">–</span>';
+    return `<div class="wu-kb-row${x.agents ? '' : ' is-pending'}">
       <span class="wu-kb">${esc(x.kb || '–')}</span>
       <span class="wu-title" title="${esc(x.title || '')}">${esc(x.title || '')}</span>
       <span class="wu-col-hide">${sevHtml}</span>
-      <span class="wu-num">${x.agents}</span>
+      <span class="wu-num${x.agents ? '' : ' zero'}">${x.agents}</span>
       <span class="wu-col-hide">${apprHtml}</span>
-      <span class="wu-hosts wu-col-hide" title="${esc(hosts)}">${x.failed ? `<span class="wu-pill fail" style="margin-right:6px">${x.failed} fehlgeschlagen</span>` : ''}${esc(hosts)}</span>
+      <span class="wu-hosts wu-col-hide" title="${esc(hosts)}">${x.failed ? `<span class="wu-pill fail" style="margin-right:6px">${x.failed} fehlgeschlagen</span>` : ''}${hostsHtml}</span>
     </div>`;
   }).join('');
   return bar + `<div class="wu-table">
     <div class="wu-kb-row wu-head">
-      <div>KB</div><div>Titel</div><div class="wu-col-hide">Schweregrad</div><div class="wu-r">Rechner</div><div class="wu-col-hide">Freigabe</div><div class="wu-col-hide">Fehlt auf</div>
+      <div>KB</div><div>Titel</div><div class="wu-col-hide">Schweregrad</div><div class="wu-r" title="Rechner, auf denen das Update freigegeben und nicht installiert ist">Fehlt auf</div><div class="wu-col-hide">Freigabe</div><div class="wu-col-hide">Rechner</div>
     </div>
     ${body}
   </div>`;
@@ -10111,7 +10132,7 @@ function _paintAgentWinupdates(agentId) {
   const d = _wuDetails[agentId];
   if (!el || !d || d._error) return;
   const ups = d.updates || [];
-  const open = ups.filter(x => !x.installed && x.action !== 'ignore');
+  const open = ups.filter(x => !x.installed && x.action === 'approve');
   const r = {
     agent_id: agentId,
     open: open.length,
@@ -10119,6 +10140,7 @@ function _paintAgentWinupdates(agentId) {
     important: open.filter(x => x.severity === 'Important').length,
     failed: open.filter(x => x.result === 'failed').length,
     ignored: ups.filter(x => !x.installed && x.action === 'ignore').length,
+    pending: _wuPendingList(ups).length,
     patches_pending: false,
     rmm_status: d.rmm_status,
     action: (d.meta || {}).action,
@@ -10145,7 +10167,7 @@ function _paintAgentWinupdates(agentId) {
       + '</div>'
     : '';
   el.innerHTML = sched + `<div class="wu-agent-head">
-      <div class="wu-sev">${open.length ? _wuSevPills(r) : ''}${d.needs_reboot ? '<span class="wu-pill reboot">Neustart nötig</span>' : ''}</div>
+      <div class="wu-sev">${(open.length || r.pending) ? _wuSevPills(r) : ''}${d.needs_reboot ? '<span class="wu-pill reboot">Neustart nötig</span>' : ''}</div>
       <div class="wu-state">${_wuState(r)}</div>
       ${btns}
     </div>

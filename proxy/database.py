@@ -4109,8 +4109,22 @@ async def get_open_action_counts() -> dict[str, int]:
 
 # ── Windows-Updates (aus dem RMM, siehe winupdate_sync.py) ───────────────────
 
-# Offen = nicht installiert und nicht ignoriert.
-_WU_OPEN = "w.installed = 0 AND COALESCE(w.action, '') <> 'ignore'"
+# Offen = freigegeben und nicht installiert: nur solche Updates installiert das
+# RMM. Noch nicht freigegeben = gefunden, aber (noch) nicht freigegeben und
+# nicht ignoriert; die Freigabe holt das RMM nach seiner Einstellung nach.
+_WU_OPEN = "(w.installed = 0 AND w.action = 'approve')"
+_WU_PENDING = "(w.installed = 0 AND COALESCE(w.action, '') NOT IN ('approve', 'ignore'))"
+# Das RMM fuehrt manche KBs doppelt (zweite ID). Ein nicht freigegebener
+# Eintrag zaehlt nur, wenn dieselbe KB auf dem Agent nicht schon freigegeben
+# oder installiert ist.
+_WU_UKEY = "COALESCE(NULLIF(w.kb, ''), w.title)"
+_WU_PENDING_ONLY = (
+    f"({_WU_PENDING} AND NOT EXISTS (SELECT 1 FROM agent_winupdates w2 "
+    "WHERE w2.agent_id = w.agent_id "
+    f"AND COALESCE(NULLIF(w2.kb, ''), w2.title) = {_WU_UKEY} "
+    "AND (w2.installed = 1 OR w2.action = 'approve')))"
+)
+_WU_HOST_LABEL = "a.hostname || COALESCE(' (' || NULLIF(a.logged_in_user, '') || ')', '')"
 _WU_SEV_RANK = (
     "CASE w.severity WHEN 'Critical' THEN 0 WHEN 'Important' THEN 1 "
     "WHEN 'Moderate' THEN 2 WHEN 'Low' THEN 3 ELSE 4 END"
@@ -4226,8 +4240,9 @@ async def get_winupdates_overview() -> list[dict]:
             "m.action, m.action_at, m.action_by, "
             "m.patch_policy, m.rmm_installed_at, m.rmm_timezone, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} THEN 1 ELSE 0 END), 0) AS open, "
-            f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.action = 'approve' THEN 1 ELSE 0 END), 0) AS approved_open, "
-            f"MIN(CASE WHEN {_WU_OPEN} AND w.action = 'approve' THEN w.approved_at END) AS approved_open_since, "
+            f"COUNT(DISTINCT CASE WHEN {_WU_PENDING_ONLY} THEN {_WU_UKEY} END) AS pending, "
+            f"COALESCE(SUM(CASE WHEN {_WU_OPEN} THEN 1 ELSE 0 END), 0) AS approved_open, "
+            f"MIN(CASE WHEN {_WU_OPEN} THEN w.approved_at END) AS approved_open_since, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.severity = 'Critical' THEN 1 ELSE 0 END), 0) AS critical, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.severity = 'Important' THEN 1 ELSE 0 END), 0) AS important, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.result = 'failed' THEN 1 ELSE 0 END), 0) AS failed, "
@@ -4272,30 +4287,34 @@ async def get_winupdate_meta(agent_id: str) -> dict | None:
 
 async def get_winupdates_by_kb() -> list[dict]:
     """Offene Updates ueber die Flotte, gruppiert nach KB (ohne KB: Titel):
-    auf wie vielen Rechnern offen, davon fehlgeschlagen, welche Rechner."""
+    auf wie vielen Rechnern freigegeben und offen (agents/hosts), davon
+    fehlgeschlagen, auf wie vielen noch nicht freigegeben (pending/
+    pending_hosts)."""
     async with _db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT COALESCE(NULLIF(w.kb, ''), w.title) AS ukey, "
+            f"SELECT {_WU_UKEY} AS ukey, "
             f"MAX(w.kb) AS kb, MAX(w.title) AS title, MIN({_WU_SEV_RANK}) AS sev_rank, "
-            "COUNT(DISTINCT w.agent_id) AS agents, "
-            "COUNT(DISTINCT CASE WHEN w.result = 'failed' THEN w.agent_id END) AS failed, "
-            "COUNT(DISTINCT CASE WHEN w.action = 'approve' THEN w.agent_id END) AS approved, "
+            f"COUNT(DISTINCT CASE WHEN {_WU_OPEN} THEN w.agent_id END) AS agents, "
+            f"COUNT(DISTINCT CASE WHEN {_WU_OPEN} AND w.result = 'failed' THEN w.agent_id END) AS failed, "
+            f"COUNT(DISTINCT CASE WHEN {_WU_PENDING_ONLY} THEN w.agent_id END) AS pending, "
             # Benutzer in Klammern hinter dem Rechner; Windows-Benutzernamen
             # enthalten kein Komma, der Split unten bleibt eindeutig.
-            "GROUP_CONCAT(DISTINCT a.hostname || COALESCE(' (' || NULLIF(a.logged_in_user, '') || ')', '')) AS hosts "
+            f"GROUP_CONCAT(DISTINCT CASE WHEN {_WU_OPEN} THEN {_WU_HOST_LABEL} END) AS hosts, "
+            f"GROUP_CONCAT(DISTINCT CASE WHEN {_WU_PENDING_ONLY} THEN {_WU_HOST_LABEL} END) AS pending_hosts "
             "FROM agent_winupdates w "
             "JOIN agents a ON a.agent_id = w.agent_id "
-            f"WHERE {_WU_OPEN} "
+            f"WHERE ({_WU_OPEN} OR {_WU_PENDING_ONLY}) "
             "AND w.agent_id NOT IN (SELECT agent_id FROM agent_blocklist) "
             "GROUP BY ukey "
-            "ORDER BY agents DESC, sev_rank, ukey"
+            "ORDER BY agents DESC, pending DESC, sev_rank, ukey"
         ) as cur:
             out = []
             for r in await cur.fetchall():
                 d = dict(r)
                 d["severity"] = ["Critical", "Important", "Moderate", "Low", None][d.pop("sev_rank")]
-                d["hosts"] = sorted(d["hosts"].split(","), key=str.lower) if d["hosts"] else []
+                for k in ("hosts", "pending_hosts"):
+                    d[k] = sorted(d[k].split(","), key=str.lower) if d[k] else []
                 out.append(d)
             return out
 
