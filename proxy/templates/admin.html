@@ -1896,9 +1896,24 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
 .wu-banner.info { border-color: var(--border); background: var(--bg-soft); }
 .wu-banner.info svg { color: var(--fg-4); }
 .wu-table { border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); overflow: hidden; }
+.wu-policy {
+  border: 1px solid var(--border); border-radius: var(--r); background: var(--bg);
+  padding: 12px 16px; margin-bottom: 14px; font-size: 12px; line-height: 1.5;
+}
+.wu-policy-head { font-size: 11px; font-weight: 600; color: var(--fg-5); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 8px; }
+.wu-policy-row + .wu-policy-row { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+.wu-policy-src { font-weight: 600; color: var(--fg); margin-bottom: 4px; }
+.wu-policy-src .wu-user { font-weight: 400; }
+.wu-policy-items { display: flex; flex-wrap: wrap; gap: 4px 22px; color: var(--fg-2); }
+.wu-policy-items .k { color: var(--fg-5); margin-right: 6px; }
+.wu-policy-missed { background: none; border: 0; padding: 0; font: inherit; color: var(--red); cursor: pointer; }
+.wu-policy-missed:hover { text-decoration: underline; }
+.wu-policy-note { color: var(--fg-5); margin-top: 8px; }
+.wu-agent-sched { font-size: 12px; color: var(--fg-4); margin-bottom: 8px; }
+.wu-agent-sched .wu-pill { margin-left: 4px; }
 .wu-head, .wu-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1.3fr) 52px minmax(150px, 1.5fr) 112px 128px minmax(120px, 1.1fr) 186px;
+  grid-template-columns: minmax(150px, 1.3fr) 52px minmax(150px, 1.5fr) 112px 128px 118px minmax(120px, 1.1fr) 186px;
   gap: 12px; align-items: center; padding: 9px 16px;
 }
 .wu-head {
@@ -1933,7 +1948,7 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
 .wu-detail { border-bottom: 1px solid var(--border); background: var(--bg-soft); padding: 2px 16px 12px 30px; }
 .wu-detail:last-child { border-bottom: none; }
 .wu-upd {
-  display: grid; grid-template-columns: 92px minmax(200px, 1fr) 84px 150px;
+  display: grid; grid-template-columns: 92px minmax(200px, 1fr) 84px 180px;
   gap: 12px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12px;
 }
 .wu-upd:last-child { border-bottom: none; }
@@ -1947,7 +1962,7 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
 .wu-agent-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; color: var(--fg-3); }
 .wu-agent-head .wu-btns { margin-left: auto; }
 .wu-kb-row {
-  display: grid; grid-template-columns: 92px minmax(200px, 1.6fr) 100px 64px minmax(160px, 1.4fr);
+  display: grid; grid-template-columns: 92px minmax(200px, 1.6fr) 100px 64px 150px minmax(160px, 1.4fr);
   gap: 12px; align-items: center; padding: 9px 16px; border-bottom: 1px solid var(--border); font-size: 12px;
 }
 .wu-kb-row:last-child { border-bottom: none; }
@@ -1956,7 +1971,7 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
 @media (max-width: 1100px) {
   .wu-head, .wu-row { grid-template-columns: minmax(120px, 1fr) 46px minmax(120px, 1fr) 186px; }
   .wu-col-hide { display: none; }
-  .wu-upd { grid-template-columns: 88px minmax(140px, 1fr) 130px; }
+  .wu-upd { grid-template-columns: 88px minmax(140px, 1fr) 160px; }
   .wu-kb-row { grid-template-columns: 88px minmax(140px, 1fr) 64px; }
 }
 
@@ -9568,7 +9583,7 @@ function openAgentFromHome(agentId, hostname) {
 let _wu = null;                  // GET /admin/api/winupdates
 let _wuByKb = [];                // GET /admin/api/winupdates/by-update
 let _wuView = 'agents';          // 'agents' | 'updates'
-let _wuFilter = 'all';           // all | open | critical | reboot | failed
+let _wuFilter = 'all';           // all | open | critical | reboot | failed | missed
 let _wuQuery = '';
 const _wuOpen = new Set();       // aufgeklappte agent_ids
 const _wuDetails = {};           // agent_id → GET /admin/api/winupdates/agent/{id}
@@ -9582,6 +9597,76 @@ const _WU_SEV = {
   Low:       ['Niedrig', ''],
 };
 const _WU_RMM_STATUS = { online: 'online', offline: 'offline', overdue: 'überfällig' };
+const _WU_APPROVE_LABEL = { critical: 'Kritisch', important: 'Wichtig', moderate: 'Mittel', low: 'Niedrig', other: 'Sonstige' };
+// Wochentage wie im RMM (Python weekday): Montag = 0
+const _WU_WEEKDAYS = ['montags', 'dienstags', 'mittwochs', 'donnerstags', 'freitags', 'samstags', 'sonntags'];
+const _WU_REBOOT = { never: 'nie', required: 'wenn nötig', always: 'immer' };
+
+function _wuPolicySource(p) {
+  if (!p || p.source === '') return 'Eigene Einstellung am Rechner';
+  return /^#\d+$/.test(p.source) ? `Policy ${p.source}` : `Policy „${p.source}“`;
+}
+function _wuPolicyApprove(p) {
+  const a = (p && p.approve) || [];
+  if (!a.length) return 'nichts (nur manuell)';
+  if (a.length === 5) return 'alle Schweregrade, auch Sonstige';
+  return a.map(k => _WU_APPROVE_LABEL[k] || k).join(', ');
+}
+function _wuPolicySchedule(p) {
+  if (!p || p.hour == null || !(p.approve || []).length) return 'keine automatische Installation';
+  const t = `${String(p.hour).padStart(2, '0')}:05`;
+  if (p.frequency === 'daily') {
+    const d = p.days || [];
+    if (!d.length) return 'keine automatische Installation';
+    return (d.length === 7 ? 'täglich' : d.map(i => _WU_WEEKDAYS[i]).join(', ')) + ' um ' + t;
+  }
+  if (p.frequency === 'monthly' && p.day) return `monatlich am ${p.day}. um ${t}`;
+  return 'keine automatische Installation';
+}
+// Termin (ISO mit Offset) → 'Do 17.12. 10:05' in Browser-Zeit
+function _wuSlot(iso) {
+  if (!iso) return '–';
+  const d = new Date(iso);
+  if (isNaN(d)) return '–';
+  const p2 = n => String(n).padStart(2, '0');
+  return `${['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'][d.getDay()]} ${p2(d.getDate())}.${p2(d.getMonth() + 1)}. ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+function _wuSlotCell(r) {
+  if (r.missed) {
+    const tip = `Letzter Termin ${_wuSlot(r.last_slot)}: das RMM hat nicht installiert, obwohl freigegebene Updates offen waren `
+      + `(Rechner zu der Zeit nicht online?). Nächster Termin ${_wuSlot(r.next_slot)}.`;
+    return `<span class="wu-pill fail" title="${esc(tip)}">verpasst</span>`;
+  }
+  if (r.next_slot) return `<span class="wu-muted" title="Nächster Installationstermin im RMM">${esc(_wuSlot(r.next_slot))}</span>`;
+  return `<span class="wu-muted" title="${r.policy ? 'Die Patch-Einstellung sieht keine automatische Installation vor' : 'Patch-Einstellung noch nicht abgeglichen'}">–</span>`;
+}
+
+// Kasten "Freigabe im RMM" ueber den Kacheln
+function _wuPolicyBox(u) {
+  const groups = u.policies || [];
+  if (u.permission !== 'ok' || !groups.length) return '';
+  const rows = groups.map(g => {
+    const p = g.policy;
+    const auto = !!g.next_slot;
+    return `<div class="wu-policy-row">
+      <div class="wu-policy-src">${esc(_wuPolicySource(p))}<span class="wu-user"> · ${g.agents} Rechner</span></div>
+      <div class="wu-policy-items">
+        <span><span class="k">Freigegeben</span>${esc(_wuPolicyApprove(p))}</span>
+        <span><span class="k">Installation</span>${esc(_wuPolicySchedule(p))}</span>
+        ${auto ? `<span><span class="k">Nächster Termin</span>${esc(_wuSlot(g.next_slot))}</span>` : ''}
+        <span><span class="k">Neustart danach</span>${esc(_WU_REBOOT[p.reboot] || '–')}</span>
+        ${g.missed ? `<button class="wu-policy-missed" type="button" onclick="wuSetFilter('missed')">${g.missed} Rechner ${g.missed === 1 ? 'hat' : 'haben'} den letzten Termin verpasst</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+  const unknown = u.policy_unknown
+    ? `<div class="wu-policy-note">${u.policy_unknown} Rechner: Patch-Einstellung noch nicht abgeglichen.</div>` : '';
+  return `<div class="wu-policy">
+    <div class="wu-policy-head">Freigabe im RMM</div>
+    ${rows}${unknown}
+    <div class="wu-policy-note">Das RMM gibt dreimal täglich alle offenen Updates frei, die die Einstellung erlaubt, und installiert sie zum Termin, aber nur auf Rechnern, die dann online sind. Wer den Termin verpasst, ist erst beim nächsten wieder dran.</div>
+  </div>`;
+}
 const _WU_ICON_WARN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
 const _WU_ICON_INFO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
 
@@ -9697,6 +9782,7 @@ function _wuRowMatches(r) {
     case 'critical': return r.critical > 0;
     case 'reboot':   return r.needs_reboot;
     case 'failed':   return r.failed > 0;
+    case 'missed':   return !!r.missed;
     default:         return true;
   }
 }
@@ -9752,9 +9838,8 @@ function _wuUpdRow(x) {
   if (x.installed) st = `<span class="wu-muted">installiert ${esc(_wuDate(x.date_installed))}</span>`;
   else if (x.action === 'ignore') st = '<span class="wu-muted">ignoriert</span>';
   else if (x.result === 'failed') st = '<span class="wu-pill fail">fehlgeschlagen</span>';
-  else if (x.downloaded) st = '<span class="wu-muted">heruntergeladen</span>';
-  else if (x.action === 'approve') st = '<span class="wu-muted">freigegeben</span>';
-  else st = '<span class="wu-muted">nicht freigegeben</span>';
+  else if (x.action === 'approve') st = `<span class="wu-muted">freigegeben${x.downloaded ? ' · heruntergeladen' : ''}</span>`;
+  else st = `<span class="wu-muted">nicht freigegeben${x.downloaded ? ' · heruntergeladen' : ''}</span>`;
   const kb = x.kb || '–';
   const kbHtml = x.info_url
     ? `<a href="${esc(x.info_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${esc(kb)}</a>`
@@ -9816,6 +9901,7 @@ function _wuRenderAgents(u) {
     critical: rows.filter(r => r.critical > 0).length,
     reboot: rows.filter(r => r.needs_reboot).length,
     failed: rows.filter(r => r.failed > 0).length,
+    missed: rows.filter(r => r.missed).length,
   };
   const chip = (mode, label) =>
     `<button class="sw-chip${_wuFilter === mode ? ' active' : ''}" type="button" onclick="wuSetFilter(${jsStr(mode)})">${label} <span class="sw-chip-count">${cnt[mode]}</span></button>`;
@@ -9824,7 +9910,7 @@ function _wuRenderAgents(u) {
       <input class="input" type="search" id="wu-q" placeholder="Rechner oder Benutzer filtern…" value="${esc(_wuQuery)}" oninput="_wuOnSearch(this)">
     </div>
     <div class="sw-filter-chips">
-      ${chip('all', 'Alle')}${chip('open', 'Offen')}${chip('critical', 'Kritisch')}${chip('reboot', 'Neustart')}${chip('failed', 'Fehlgeschlagen')}
+      ${chip('all', 'Alle')}${chip('open', 'Offen')}${chip('critical', 'Kritisch')}${chip('reboot', 'Neustart')}${chip('failed', 'Fehlgeschlagen')}${chip('missed', 'Termin verpasst')}
     </div>
   </div>`;
   const shown = rows.filter(_wuRowMatches);
@@ -9842,6 +9928,7 @@ function _wuRenderAgents(u) {
       <div class="wu-sev">${_wuSevPills(r)}</div>
       <div class="wu-col-hide">${r.needs_reboot ? '<span class="wu-pill reboot">Neustart nötig</span>' : ''}</div>
       <div class="wu-col-hide wu-muted">${esc(_wuDate(r.last_installed))}</div>
+      <div class="wu-col-hide">${_wuSlotCell(r)}</div>
       <div class="wu-col-hide wu-state">${_wuState(r)}</div>
       ${_wuButtons(r)}
     </div>`;
@@ -9852,8 +9939,8 @@ function _wuRenderAgents(u) {
   return bar + `<div class="wu-table">
     <div class="wu-head">
       <div>Rechner</div><div class="wu-r">Offen</div><div>Schweregrad</div>
-      <div class="wu-col-hide">Neustart</div><div class="wu-col-hide">Letzte Installation</div>
-      <div class="wu-col-hide">Stand</div><div></div>
+      <div class="wu-col-hide">Neustart</div><div class="wu-col-hide" title="Zuletzt über das RMM installiert">Letzte Installation</div>
+      <div class="wu-col-hide">Nächster Termin</div><div class="wu-col-hide">Stand</div><div></div>
     </div>
     ${body}
   </div>`;
@@ -9879,17 +9966,23 @@ function _wuRenderByKb() {
       ? (sev[1] ? `<span class="wu-pill ${sev[1]}">${sev[0]}</span>` : `<span class="wu-muted">${sev[0]}</span>`)
       : '<span class="wu-muted">Sonstige</span>';
     const hosts = (x.hosts || []).join(', ');
+    const appr = x.approved || 0;
+    const apprHtml = appr >= x.agents
+      ? '<span class="wu-muted">freigegeben</span>'
+      : (appr ? `<span class="wu-muted">${appr} von ${x.agents} freigegeben</span>`
+              : '<span class="wu-muted" title="Das RMM gibt es beim nächsten Freigabe-Lauf frei, wenn die Einstellung den Schweregrad erlaubt">noch nicht freigegeben</span>');
     return `<div class="wu-kb-row">
       <span class="wu-kb">${esc(x.kb || '–')}</span>
       <span class="wu-title" title="${esc(x.title || '')}">${esc(x.title || '')}</span>
       <span class="wu-col-hide">${sevHtml}</span>
       <span class="wu-num">${x.agents}</span>
+      <span class="wu-col-hide">${apprHtml}</span>
       <span class="wu-hosts wu-col-hide" title="${esc(hosts)}">${x.failed ? `<span class="wu-pill fail" style="margin-right:6px">${x.failed} fehlgeschlagen</span>` : ''}${esc(hosts)}</span>
     </div>`;
   }).join('');
   return bar + `<div class="wu-table">
     <div class="wu-kb-row wu-head">
-      <div>KB</div><div>Titel</div><div class="wu-col-hide">Schweregrad</div><div class="wu-r">Rechner</div><div class="wu-col-hide">Fehlt auf</div>
+      <div>KB</div><div>Titel</div><div class="wu-col-hide">Schweregrad</div><div class="wu-r">Rechner</div><div class="wu-col-hide">Freigabe</div><div class="wu-col-hide">Fehlt auf</div>
     </div>
     ${body}
   </div>`;
@@ -9909,7 +10002,7 @@ function _paintWinupdates() {
   if (sync) sync.disabled = !!u.syncing;
   const all = document.getElementById('wu-install-all-btn');
   if (all) all.disabled = u.permission === 'missing' || !(u.agents || []).some(r => _wuHasOpen(r) && _wuOnline(r));
-  el.innerHTML = _wuBanners(u) + _wuKpis(u)
+  el.innerHTML = _wuBanners(u) + _wuPolicyBox(u) + _wuKpis(u)
     + (_wuView === 'updates' ? _wuRenderByKb() : _wuRenderAgents(u));
 }
 
@@ -10044,7 +10137,14 @@ function _paintAgentWinupdates(agentId) {
     <button class="btn ${online && open.length ? 'btn-primary' : 'btn-ghost'} btn-sm" ${online && open.length ? '' : 'disabled'}
       onclick="wuInstallAgent(event, ${jsStr(agentId)}, this)">Installieren</button>
   </div>`;
-  el.innerHTML = `<div class="wu-agent-head">
+  const s = d.schedule || {};
+  const sched = s.policy
+    ? `<div class="wu-agent-sched">Freigabe im RMM: ${esc(_wuPolicySource(s.policy))} · ${esc(_wuPolicySchedule(s.policy))}`
+      + (s.next_slot ? ` · nächster Termin ${esc(_wuSlot(s.next_slot))}` : '')
+      + (s.missed ? `<span class="wu-pill fail" title="Letzter Termin ${esc(_wuSlot(s.last_slot))}: das RMM hat nicht installiert, obwohl freigegebene Updates offen waren">letzten Termin verpasst</span>` : '')
+      + '</div>'
+    : '';
+  el.innerHTML = sched + `<div class="wu-agent-head">
       <div class="wu-sev">${open.length ? _wuSevPills(r) : ''}${d.needs_reboot ? '<span class="wu-pill reboot">Neustart nötig</span>' : ''}</div>
       <div class="wu-state">${_wuState(r)}</div>
       ${btns}

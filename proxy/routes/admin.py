@@ -5559,12 +5559,18 @@ async def winupdates_overview():
     else:
         permission = "ok"
     totals = {"agents": len(rows), "agents_open": 0, "updates_open": 0,
-              "critical": 0, "failed": 0, "needs_reboot": 0}
+              "critical": 0, "failed": 0, "needs_reboot": 0, "missed": 0}
+    # Freigabe-Regeln: Agents mit gleicher Patch-Einstellung zusammenfassen
+    policies: dict[str, dict] = {}
     for r in rows:
         f = (flags or {}).get(r["agent_id"])
         r["rmm_status"] = f["status"] if f else None
         r["needs_reboot"] = bool(f and f["needs_reboot"])
         r["patches_pending"] = bool(f and f["patches_pending"])
+        sched = winupdate_sync.schedule_state(r)
+        for k in ("patch_policy", "approved_open_since", "rmm_timezone"):
+            r.pop(k, None)
+        r.update(sched)
         if r["open"]:
             totals["agents_open"] += 1
         totals["updates_open"] += r["open"]
@@ -5572,6 +5578,17 @@ async def winupdates_overview():
         totals["failed"] += r["failed"]
         if r["needs_reboot"]:
             totals["needs_reboot"] += 1
+        if r["missed"]:
+            totals["missed"] += 1
+        if sched["policy"] is not None:
+            key = json.dumps(sched["policy"], sort_keys=True)
+            g = policies.setdefault(key, {
+                "policy": sched["policy"], "agents": 0, "missed": 0, "next_slot": None})
+            g["agents"] += 1
+            g["missed"] += 1 if r["missed"] else 0
+            ns = r["next_slot"]
+            if ns and (g["next_slot"] is None or ns < g["next_slot"]):
+                g["next_slot"] = ns
     return {
         "permission": permission,
         "rmm_available": flags is not None,
@@ -5579,6 +5596,8 @@ async def winupdates_overview():
         "last_sync_at": last.get("synced_at") if last else None,
         "agents": rows,
         "totals": totals,
+        "policies": sorted(policies.values(), key=lambda g: -g["agents"]),
+        "policy_unknown": sum(1 for r in rows if r["policy"] is None),
     }
 
 
@@ -5593,13 +5612,27 @@ async def winupdates_agent(agent_id: str):
     agent = await _wu_agent_or_404(agent_id)
     flags = await _wu_flags()
     f = (flags or {}).get(agent_id)
+    meta = await database.get_winupdate_meta(agent_id) or {}
+    updates = await database.get_agent_winupdates(agent_id)
+    approved_open = [u for u in updates
+                     if not u["installed"] and u.get("action") == "approve"]
+    sched = winupdate_sync.schedule_state({
+        "patch_policy": meta.get("patch_policy"),
+        "rmm_timezone": meta.get("rmm_timezone"),
+        "rmm_installed_at": meta.get("rmm_installed_at"),
+        "approved_open": len(approved_open),
+        "approved_open_since": min(
+            (u["approved_at"] for u in approved_open if u.get("approved_at")), default=None),
+    })
+    meta.pop("patch_policy", None)
     return {
         "agent_id": agent_id,
         "hostname": agent.get("hostname"),
-        "meta": await database.get_winupdate_meta(agent_id) or {},
+        "meta": meta,
         "rmm_status": f["status"] if f else None,
         "needs_reboot": bool(f and f["needs_reboot"]),
-        "updates": await database.get_agent_winupdates(agent_id),
+        "schedule": sched,
+        "updates": updates,
     }
 
 

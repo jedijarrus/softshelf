@@ -827,17 +827,27 @@
 <h3>Abgleich</h3>
 <p>Stündlich holt {{SF_BRAND}} die Update-Liste jedes registrierten Rechners aus Tactical, der erste Lauf zwei Minuten nach dem Start. <code>Jetzt abgleichen</code> startet einen Lauf sofort, im Agent-Detail gleicht <code>Abgleichen</code> einen einzelnen Rechner ab. Die Liste kommt aus der Datenbank von Tactical, der Rechner muss dafür nicht online sein.</p>
 
+<h3>Freigabe im RMM</h3>
+<p>Der Kasten über den Kacheln zeigt die Patch-Einstellung, die in Tactical für die Rechner gilt: aus welcher Policy sie kommt, welche Schweregrade freigegeben werden, wann installiert wird, der nächste Termin und ob danach neu gestartet wird. Haben Rechner unterschiedliche Einstellungen, steht jede mit ihrer Rechnerzahl da. Die Einstellung kommt mit jedem Abgleich mit.</p>
+<p>So arbeitet Tactical:</p>
+<ul>
+  <li><b>Freigabe:</b> Dreimal am Tag (0, 8 und 16 Uhr Serverzeit) setzt Tactical jedes offene Update auf „freigegeben“, dessen Schweregrad die Einstellung erlaubt. „Sonstige“ sind Updates ohne Schweregrad, das ist der Großteil. Eine Freigabe wird nie zurückgenommen.</li>
+  <li><b>Installation:</b> Jede Stunde um :05 prüft Tactical, ob ein Rechner dran ist (Wochentag bzw. Monatstag und Stunde in der Zeitzone des Rechners, höchstens einmal am Tag). Installiert werden die freigegebenen Updates, aber nur auf Rechnern, die genau dann online sind.</li>
+  <li><b>Termin verpasst:</b> Ein Rechner, der zum Termin nicht online ist, wartet bis zum nächsten Termin. {{SF_BRAND}} markiert ihn als „verpasst“, wenn beim letzten Termin schon freigegebene Updates offen waren und Tactical seitdem keine Installation angestoßen hat. Der Filter <code>Termin verpasst</code> zeigt diese Rechner; <code>Installieren</code> holt es sofort nach.</li>
+</ul>
+
 <h3>Ansicht „Rechner“</h3>
 <ul>
   <li><b>Kacheln:</b> Rechner mit Updates, offene Updates, davon kritisch, Neustart nötig, fehlgeschlagen. Ein Klick setzt den passenden Filter.</li>
   <li><b>Offen</b> heißt: nicht installiert und nicht ignoriert. Die Zahl wird nach Schweregrad aufgeteilt (kritisch, wichtig, sonstige). „offen laut RMM“ steht da, wenn Tactical freigegebene Updates meldet, der Abgleich aber noch keine Liste hat.</li>
-  <li><b>Letzte Installation</b> ist das jüngste Installationsdatum aus Tactical, in dessen Zeitzone.</li>
+  <li><b>Letzte Installation</b> ist das jüngste Installationsdatum aus Tactical, in dessen Zeitzone. Tactical kennt das Datum nur für Updates, die es selbst installiert hat; was Windows Update auf eigene Faust installiert, steht ohne Datum in der Liste.</li>
+  <li><b>Nächster Termin</b> ist der nächste Installationstermin laut Patch-Einstellung, oder „verpasst“ (siehe oben).</li>
   <li><b>Stand</b> zeigt den letzten Abgleich und eine zuletzt angestoßene Suche oder Installation.</li>
   <li>Ein Klick auf die Zeile klappt die Updates auf: KB (verlinkt), Titel, Schweregrad, Status. Installierte Updates lassen sich dazuschalten.</li>
 </ul>
 
 <h3>Ansicht „Updates“</h3>
-<p>Dieselben offenen Updates nach KB gruppiert: auf wie vielen Rechnern ein Update fehlt, auf wie vielen es fehlgeschlagen ist und welche Rechner es sind.</p>
+<p>Dieselben offenen Updates nach KB gruppiert: auf wie vielen Rechnern ein Update fehlt, ob es dort schon freigegeben ist, auf wie vielen es fehlgeschlagen ist und welche Rechner es sind. Ein frisch gefundenes Update steht bis zum nächsten Freigabe-Lauf auf „noch nicht freigegeben“.</p>
 
 <h3>Suchen und Installieren</h3>
 <ul>

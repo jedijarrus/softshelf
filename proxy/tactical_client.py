@@ -526,6 +526,65 @@ class TacticalClient:
             data = r.json()
             return data if isinstance(data, list) else []
 
+    async def get_patch_policy(self, agent_id: str) -> dict:
+        """Die fuer den Agent gueltige Patch-Einstellung des RMM (Policy mit
+        den Abweichungen am Agent schon verrechnet), normalisiert:
+
+          policy        {source, approve, frequency, days, hour, day, reboot}
+                        oder None, wenn das RMM keine liefert
+          installed_at  letzter Installationsauftrag des RMM (ISO, UTC) oder None
+          timezone      Zeitzone des Agents (IANA-Name) oder None
+
+        days sind Wochentage wie Python weekday() (Montag = 0), so rechnet
+        auch das RMM. Wirft bei HTTP-Fehlern."""
+        _check_agent(agent_id)
+        base, headers = await self._connection()
+        async with self._client(headers, timeout=45) as c:
+            r = await c.get(f"{base}/agents/{agent_id}/")
+            if r.status_code == 403:
+                raise RMMPermissionError("View Agents")
+            r.raise_for_status()
+            data = r.json()
+        tz = data.get("time_zone") or data.get("timezone")
+        out = {
+            "policy": None,
+            "installed_at": data.get("patches_last_installed") or None,
+            "timezone": tz if isinstance(tz, str) and tz else None,
+        }
+        p = data.get("effective_patch_policy")
+        if not isinstance(p, dict) or not p:
+            return out
+        pid = p.get("policy")
+        source = None
+        applied = data.get("applied_policies") or {}
+        for key in ("agent_policy", "site_policy", "client_policy", "default_policy"):
+            pol = applied.get(key)
+            if pid is not None and isinstance(pol, dict) and pol.get("id") == pid:
+                source = pol.get("name")
+                break
+        if pid is None:
+            source = ""          # eigene Einstellung am Agent, keine Policy
+        elif not source:
+            source = f"#{pid}"
+
+        def _int(v, lo, hi):
+            return v if isinstance(v, int) and lo <= v <= hi else None
+
+        freq = p.get("run_time_frequency")
+        reboot = p.get("reboot_after_install")
+        out["policy"] = {
+            "source": str(source)[:80],
+            "approve": [k for k in ("critical", "important", "moderate", "low", "other")
+                        if p.get(k) == "approve"],
+            "frequency": freq if freq in ("daily", "monthly") else None,
+            "days": sorted({d for d in (p.get("run_time_days") or [])
+                            if isinstance(d, int) and 0 <= d <= 6}),
+            "hour": _int(p.get("run_time_hour"), 0, 23),
+            "day": _int(p.get("run_time_day"), 1, 31),
+            "reboot": reboot if reboot in ("never", "required", "always") else None,
+        }
+        return out
+
     async def _winupdate_post(self, agent_id: str, what: str) -> str:
         _check_agent(agent_id)
         base, headers = await self._connection()

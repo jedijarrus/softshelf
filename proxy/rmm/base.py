@@ -106,6 +106,11 @@ class RMMClient(Protocol):
         date_installed. Wirft RMMPermissionError wenn das RMM den Zugriff
         verweigert."""
 
+    async def get_patch_policy(self, agent_id: str) -> dict:
+        """Gueltige Patch-Einstellung des Agents: {policy: {source, approve,
+        frequency, days, hour, day, reboot} | None, installed_at, timezone}.
+        Optional — fehlt die Methode, zeigt der Tab keine Freigabe-Regeln."""
+
     async def scan_winupdates(self, agent_id: str) -> str:
         """Windows-Update-Suche auf dem Agent anstossen (fire-and-forget)."""
 

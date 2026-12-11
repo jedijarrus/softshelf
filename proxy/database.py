@@ -265,19 +265,27 @@ async def init_db():
                 result         TEXT,
                 date_installed TEXT,
                 info_url       TEXT,
+                approved_at    TEXT,
                 PRIMARY KEY (agent_id, update_id)
             );
 
             -- Stand des Abgleichs + letzte ausgeloeste Aktion pro Agent.
             -- status: ok | forbidden | not_found | error
+            -- patch_policy: gueltige Patch-Einstellung im RMM als JSON
+            -- (winupdate_sync.py), rmm_installed_at: letzter
+            -- Installationsauftrag des RMM (UTC), rmm_timezone: Zeitzone des
+            -- Agents im RMM.
             CREATE TABLE IF NOT EXISTS agent_winupdate_meta (
-                agent_id   TEXT PRIMARY KEY,
-                synced_at  TEXT,
-                status     TEXT,
-                error      TEXT,
-                action     TEXT,
-                action_at  TEXT,
-                action_by  TEXT
+                agent_id         TEXT PRIMARY KEY,
+                synced_at        TEXT,
+                status           TEXT,
+                error            TEXT,
+                action           TEXT,
+                action_at        TEXT,
+                action_by        TEXT,
+                patch_policy     TEXT,
+                rmm_installed_at TEXT,
+                rmm_timezone     TEXT
             );
 
             CREATE TABLE IF NOT EXISTS discovery_enrichment (
@@ -877,6 +885,18 @@ async def init_db():
                 "ALTER TABLE agent_scan_meta ADD COLUMN auto_scan_failures "
                 "INTEGER NOT NULL DEFAULT 0"
             )
+
+        # Migration: Windows-Updates — Freigabe-Zeitpunkt pro Update,
+        # Patch-Einstellung des RMM pro Agent
+        async with db.execute("PRAGMA table_info(agent_winupdates)") as cur:
+            awu_cols = {row[1] for row in await cur.fetchall()}
+        if "approved_at" not in awu_cols:
+            await db.execute("ALTER TABLE agent_winupdates ADD COLUMN approved_at TEXT")
+        async with db.execute("PRAGMA table_info(agent_winupdate_meta)") as cur:
+            awm_cols = {row[1] for row in await cur.fetchall()}
+        for col in ("patch_policy", "rmm_installed_at", "rmm_timezone"):
+            if col not in awm_cols:
+                await db.execute(f"ALTER TABLE agent_winupdate_meta ADD COLUMN {col} TEXT")
 
         # Migration: profile.auto_update + auto_update_at
         async with db.execute("PRAGMA table_info(profiles)") as cur:
@@ -4100,15 +4120,27 @@ _WU_SEV_RANK = (
 async def replace_agent_winupdates(agent_id: str, rows: list[dict]):
     """Ersetzt den Update-Stand eines Agents atomar und setzt den Abgleich
     auf ok. `rows`: dicts mit update_id, kb, title, severity, categories,
-    installed, downloaded, action, result, date_installed, info_url."""
+    installed, downloaded, action, result, date_installed, info_url.
+
+    approved_at = wann Softshelf das Update zum ersten Mal als freigegeben
+    gesehen hat (UTC). Bleibt ueber Abgleiche erhalten, solange die Freigabe
+    besteht — Grundlage fuer "Termin verpasst"."""
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     async with _db() as db:
+        async with db.execute(
+            "SELECT update_id, approved_at FROM agent_winupdates "
+            "WHERE agent_id = ? AND action = 'approve'",
+            (agent_id,),
+        ) as cur:
+            approved_since = {r[0]: r[1] for r in await cur.fetchall()}
         await db.execute("DELETE FROM agent_winupdates WHERE agent_id = ?", (agent_id,))
         if rows:
             await db.executemany(
                 "INSERT OR REPLACE INTO agent_winupdates "
                 "(agent_id, update_id, kb, title, severity, categories, installed, "
-                " downloaded, action, result, date_installed, info_url) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " downloaded, action, result, date_installed, info_url, approved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         agent_id, r["update_id"], r.get("kb"), r.get("title"),
@@ -4117,6 +4149,8 @@ async def replace_agent_winupdates(agent_id: str, rows: list[dict]):
                         1 if r.get("downloaded") else 0,
                         r.get("action"), r.get("result"),
                         r.get("date_installed"), r.get("info_url"),
+                        (approved_since.get(r["update_id"]) or now)
+                        if r.get("action") == "approve" else None,
                     )
                     for r in rows
                 ],
@@ -4145,6 +4179,27 @@ async def set_winupdate_sync_status(agent_id: str, status: str, error: str | Non
         await db.commit()
 
 
+async def set_winupdate_policy(agent_id: str, policy: dict | None,
+                               installed_at: str | None, tz: str | None):
+    """Patch-Einstellung des RMM fuer den Agent merken (winupdate_sync.py)."""
+    async with _db() as db:
+        await db.execute(
+            "INSERT INTO agent_winupdate_meta "
+            "(agent_id, patch_policy, rmm_installed_at, rmm_timezone) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(agent_id) DO UPDATE SET "
+            "patch_policy = excluded.patch_policy, "
+            "rmm_installed_at = excluded.rmm_installed_at, "
+            "rmm_timezone = excluded.rmm_timezone",
+            (
+                agent_id,
+                json.dumps(policy, sort_keys=True) if policy else None,
+                (installed_at or "")[:40] or None,
+                (tz or "")[:64] or None,
+            ),
+        )
+        await db.commit()
+
+
 async def record_winupdate_action(agent_id: str, action: str, user: str | None):
     """Merkt die zuletzt ausgeloeste Aktion (scan/install) fuer die Anzeige."""
     async with _db() as db:
@@ -4169,7 +4224,10 @@ async def get_winupdates_overview() -> list[dict]:
             "SELECT a.agent_id, a.hostname, a.logged_in_user, a.last_seen, a.ring, "
             "m.synced_at, m.status AS sync_status, m.error AS sync_error, "
             "m.action, m.action_at, m.action_by, "
+            "m.patch_policy, m.rmm_installed_at, m.rmm_timezone, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} THEN 1 ELSE 0 END), 0) AS open, "
+            f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.action = 'approve' THEN 1 ELSE 0 END), 0) AS approved_open, "
+            f"MIN(CASE WHEN {_WU_OPEN} AND w.action = 'approve' THEN w.approved_at END) AS approved_open_since, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.severity = 'Critical' THEN 1 ELSE 0 END), 0) AS critical, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.severity = 'Important' THEN 1 ELSE 0 END), 0) AS important, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.result = 'failed' THEN 1 ELSE 0 END), 0) AS failed, "
@@ -4192,7 +4250,8 @@ async def get_agent_winupdates(agent_id: str) -> list[dict]:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT w.update_id, w.kb, w.title, w.severity, w.categories, "
-            "w.installed, w.downloaded, w.action, w.result, w.date_installed, w.info_url "
+            "w.installed, w.downloaded, w.action, w.result, w.date_installed, w.info_url, "
+            "w.approved_at "
             "FROM agent_winupdates w WHERE w.agent_id = ? "
             "ORDER BY w.installed, (COALESCE(w.action, '') = 'ignore'), "
             f"{_WU_SEV_RANK}, w.date_installed DESC, w.kb",
@@ -4221,6 +4280,7 @@ async def get_winupdates_by_kb() -> list[dict]:
             f"MAX(w.kb) AS kb, MAX(w.title) AS title, MIN({_WU_SEV_RANK}) AS sev_rank, "
             "COUNT(DISTINCT w.agent_id) AS agents, "
             "COUNT(DISTINCT CASE WHEN w.result = 'failed' THEN w.agent_id END) AS failed, "
+            "COUNT(DISTINCT CASE WHEN w.action = 'approve' THEN w.agent_id END) AS approved, "
             # Benutzer in Klammern hinter dem Rechner; Windows-Benutzernamen
             # enthalten kein Komma, der Split unten bleibt eindeutig.
             "GROUP_CONCAT(DISTINCT a.hostname || COALESCE(' (' || NULLIF(a.logged_in_user, '') || ')', '')) AS hosts "

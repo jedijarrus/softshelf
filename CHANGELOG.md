@@ -11,6 +11,19 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Added
 
+- **Windows Updates: Freigabe aus dem RMM.** Der Abgleich holt pro Rechner
+  zusätzlich die gültige Patch-Einstellung (Policy, freigegebene
+  Schweregrade, Zeitplan, Neustart, letzter Installationsauftrag, Zeitzone).
+  Neuer Kasten „Freigabe im RMM“ über den Kacheln: Policy mit Rechnerzahl,
+  was freigegeben wird, wann installiert wird, nächster Termin, Neustart und
+  wie viele Rechner den letzten Termin verpasst haben. Pro Rechner neue
+  Spalte „Nächster Termin“, „verpasst“ wenn beim letzten Termin schon
+  freigegebene Updates offen waren und das RMM seitdem keine Installation
+  angestoßen hat (Rechner war nicht online); dazu Filter „Termin verpasst“.
+  Die Ansicht nach Update zeigt, auf wie vielen Rechnern ein Update
+  freigegeben ist, das Agent-Detail die Einstellung und den nächsten Termin.
+  Neue Spalten `agent_winupdates.approved_at`,
+  `agent_winupdate_meta.patch_policy` / `rmm_installed_at` / `rmm_timezone`.
 - **Benutzer neben dem Rechnernamen.** Im Tab „Windows Updates“ steht hinter
   jedem Rechner der angemeldete Benutzer (auch in der Ansicht nach Update,
   dort in Klammern), die Suche findet auch Benutzernamen. Die Rechner-

@@ -88,7 +88,7 @@ Background-Jobs. Auf dem Host unter `/opt/softshelf/`.
 | `choco_scanner.py` | Per-Agent choco-Inventur. |
 | `inventory_scan.py` | Laufende Flotten-Inventur alle 15 Min: Online-Status aus dem RMM (`list_online_agent_ids`), Fälligkeit über `agent_scan_meta.auto_scan_at` / `auto_scan_failures`. |
 | `winget_enrichment.py` | Täglich 02:30: Tactical-Software ↔ winget-Catalog Matching. |
-| `winupdate_sync.py` | Stündlich: Windows-Update-Stand der registrierten Agents aus dem RMM (`get_winupdates`) nach `agent_winupdates`; Nach-Abgleich nach Suche/Installation. |
+| `winupdate_sync.py` | Stündlich: Windows-Update-Stand der registrierten Agents aus dem RMM (`get_winupdates`) nach `agent_winupdates`, dazu die gültige Patch-Einstellung (`get_patch_policy`, best effort); Nach-Abgleich nach Suche/Installation; `schedule_state` rechnet letzten/nächsten Installationstermin und „Termin verpasst“ aus. |
 | `middleware/csrf.py` | CSRF-Schutz für state-changing Methoden. |
 | `middleware/rate_limit.py` | Per-IP Rate-Limiting mit separaten Buckets für Login / Admin-API / Register. |
 | `middleware/audit_logger.py` | HTTP-Request-Log. |
@@ -198,11 +198,14 @@ agent_winupdates          -- Windows-Updates aus dem RMM (winupdate_sync.py)
   agent_id, update_id PK  -- update_id = ID im RMM
   kb, title, severity, categories, installed, downloaded,
   action (approve|ignore|nothing|inherit), result (n/a|success|failed),
-  date_installed (Zeitzone des RMM), info_url
+  date_installed (Zeitzone des RMM), info_url,
+  approved_at (UTC, seit wann Softshelf das Update als freigegeben sieht)
 
 agent_winupdate_meta      -- Abgleich-Stand + letzte Aktion pro Agent
   agent_id PK, synced_at, status (ok|forbidden|not_found|error), error,
-  action (scan|install), action_at, action_by
+  action (scan|install), action_at, action_by,
+  patch_policy (JSON: source, approve[], frequency, days[], hour, day, reboot),
+  rmm_installed_at (letzter Installationsauftrag des RMM, UTC), rmm_timezone
 
 agent_scan_meta           -- Per-Agent Scan/Action-Metadaten
   agent_id               PK
@@ -832,9 +835,9 @@ Alle mit `max_instances=1, coalesce=True`.
 - `PATCH /agents/{id}/ring`, `POST /agents/{id}/revoke`, `/ban`, `/unban`, `DELETE /agents/{id}` — admin-only
 
 **Windows-Updates (Stand aus dem RMM):**
-- `GET /winupdates` — pro Agent offene Updates nach Schweregrad, fehlgeschlagene, letzte Installation, `needs_reboot`/RMM-Status (60-s-Cache der Agent-Liste), `permission` ok|missing|unknown
-- `GET /winupdates/by-update` — offene Updates nach KB gruppiert
-- `GET /winupdates/agent/{id}` — alle Updates eines Agents
+- `GET /winupdates` — pro Agent offene Updates nach Schweregrad, fehlgeschlagene, letzte Installation, `needs_reboot`/RMM-Status (60-s-Cache der Agent-Liste), `permission` ok|missing|unknown; pro Agent `policy`, `last_slot`, `next_slot`, `missed`; `policies` = Agents mit gleicher Patch-Einstellung zusammengefasst (Anzahl, verpasst, nächster Termin)
+- `GET /winupdates/by-update` — offene Updates nach KB gruppiert, mit `approved` (auf wie vielen Agents freigegeben)
+- `GET /winupdates/agent/{id}` — alle Updates eines Agents, `schedule` (Patch-Einstellung, Termine, verpasst)
 - `POST /winupdates/sync`, `POST /winupdates/agent/{id}/sync` — Abgleich *(operator OK)*
 - `POST /winupdates/agent/{id}/scan`, `/install` — im RMM anstoßen, nur wenn dort online (sonst 409) *(operator OK)*
 - `POST /winupdates/install-all` — alle Agents mit offenen Updates, die online sind *(operator OK)*
@@ -985,7 +988,7 @@ Signatur. Kernfunktionen:
 | `get_installed_software(agent_id)` | Software-Inventur (winget-Enrichment, custom-Detection) |
 | `find_agent_by_hostname(host)` | Setup-Register-Flow |
 | `check_agent_status(agent_id)` | Pre-Flight-Check vor Dispatch |
-| `get_agent_patch_flags()`, `get_winupdates(agent_id)`, `scan_winupdates`, `install_winupdates` | Tab „Windows Updates“ (optional; ohne sie meldet der Abgleich `error`) |
+| `get_agent_patch_flags()`, `get_winupdates(agent_id)`, `scan_winupdates`, `install_winupdates`, `get_patch_policy(agent_id)` | Tab „Windows Updates“ (optional; ohne sie meldet der Abgleich `error`, ohne `get_patch_policy` fehlt nur der Freigabe-Kasten) |
 
 ### Schritte fuer einen Wechsel
 
