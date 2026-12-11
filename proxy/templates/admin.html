@@ -9856,12 +9856,9 @@ function _wuUpdRow(x) {
   </div>`;
 }
 
-// Gefunden, aber noch nicht freigegeben. Doppelte Eintraege derselben KB
-// zaehlen nicht, wenn die KB schon freigegeben oder installiert ist.
+// Gefunden, aber noch nicht freigegeben (und nicht ignoriert).
 function _wuPendingList(ups) {
-  const key = x => x.kb || x.title || '';
-  const covered = new Set(ups.filter(x => x.installed || x.action === 'approve').map(key));
-  return ups.filter(x => !x.installed && x.action !== 'approve' && x.action !== 'ignore' && !covered.has(key(x)));
+  return ups.filter(x => !x.installed && x.action !== 'approve' && x.action !== 'ignore');
 }
 
 function _wuRenderUpdates(d, agentId) {

@@ -4114,16 +4114,10 @@ async def get_open_action_counts() -> dict[str, int]:
 # nicht ignoriert; die Freigabe holt das RMM nach seiner Einstellung nach.
 _WU_OPEN = "(w.installed = 0 AND w.action = 'approve')"
 _WU_PENDING = "(w.installed = 0 AND COALESCE(w.action, '') NOT IN ('approve', 'ignore'))"
-# Das RMM fuehrt manche KBs doppelt (zweite ID). Ein nicht freigegebener
-# Eintrag zaehlt nur, wenn dieselbe KB auf dem Agent nicht schon freigegeben
-# oder installiert ist.
+# Eine KB kann mehrere Eintraege haben (eigene Update-ID je Version, z. B.
+# monatliches Tool zum Entfernen boesartiger Software, Security platform).
+# Jeder nicht installierte Eintrag ist ein eigenes Update und zaehlt einzeln.
 _WU_UKEY = "COALESCE(NULLIF(w.kb, ''), w.title)"
-_WU_PENDING_ONLY = (
-    f"({_WU_PENDING} AND NOT EXISTS (SELECT 1 FROM agent_winupdates w2 "
-    "WHERE w2.agent_id = w.agent_id "
-    f"AND COALESCE(NULLIF(w2.kb, ''), w2.title) = {_WU_UKEY} "
-    "AND (w2.installed = 1 OR w2.action = 'approve')))"
-)
 _WU_HOST_LABEL = "a.hostname || COALESCE(' (' || NULLIF(a.logged_in_user, '') || ')', '')"
 _WU_SEV_RANK = (
     "CASE w.severity WHEN 'Critical' THEN 0 WHEN 'Important' THEN 1 "
@@ -4240,7 +4234,7 @@ async def get_winupdates_overview() -> list[dict]:
             "m.action, m.action_at, m.action_by, "
             "m.patch_policy, m.rmm_installed_at, m.rmm_timezone, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} THEN 1 ELSE 0 END), 0) AS open, "
-            f"COUNT(DISTINCT CASE WHEN {_WU_PENDING_ONLY} THEN {_WU_UKEY} END) AS pending, "
+            f"COALESCE(SUM(CASE WHEN {_WU_PENDING} THEN 1 ELSE 0 END), 0) AS pending, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} THEN 1 ELSE 0 END), 0) AS approved_open, "
             f"MIN(CASE WHEN {_WU_OPEN} THEN w.approved_at END) AS approved_open_since, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} AND w.severity = 'Critical' THEN 1 ELSE 0 END), 0) AS critical, "
@@ -4297,14 +4291,14 @@ async def get_winupdates_by_kb() -> list[dict]:
             f"MAX(w.kb) AS kb, MAX(w.title) AS title, MIN({_WU_SEV_RANK}) AS sev_rank, "
             f"COUNT(DISTINCT CASE WHEN {_WU_OPEN} THEN w.agent_id END) AS agents, "
             f"COUNT(DISTINCT CASE WHEN {_WU_OPEN} AND w.result = 'failed' THEN w.agent_id END) AS failed, "
-            f"COUNT(DISTINCT CASE WHEN {_WU_PENDING_ONLY} THEN w.agent_id END) AS pending, "
+            f"COUNT(DISTINCT CASE WHEN {_WU_PENDING} THEN w.agent_id END) AS pending, "
             # Benutzer in Klammern hinter dem Rechner; Windows-Benutzernamen
             # enthalten kein Komma, der Split unten bleibt eindeutig.
             f"GROUP_CONCAT(DISTINCT CASE WHEN {_WU_OPEN} THEN {_WU_HOST_LABEL} END) AS hosts, "
-            f"GROUP_CONCAT(DISTINCT CASE WHEN {_WU_PENDING_ONLY} THEN {_WU_HOST_LABEL} END) AS pending_hosts "
+            f"GROUP_CONCAT(DISTINCT CASE WHEN {_WU_PENDING} THEN {_WU_HOST_LABEL} END) AS pending_hosts "
             "FROM agent_winupdates w "
             "JOIN agents a ON a.agent_id = w.agent_id "
-            f"WHERE ({_WU_OPEN} OR {_WU_PENDING_ONLY}) "
+            f"WHERE ({_WU_OPEN} OR {_WU_PENDING}) "
             "AND w.agent_id NOT IN (SELECT agent_id FROM agent_blocklist) "
             "GROUP BY ukey "
             "ORDER BY agents DESC, pending DESC, sev_rank, ukey"
