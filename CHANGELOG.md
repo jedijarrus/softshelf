@@ -11,6 +11,12 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Added
 
+- **Benutzer neben dem Rechnernamen.** Im Tab „Windows Updates“ steht hinter
+  jedem Rechner der angemeldete Benutzer (auch in der Ansicht nach Update,
+  dort in Klammern), die Suche findet auch Benutzernamen. Die Rechner-
+  Detailansicht zeigt den Benutzer oben neben dem Namen; vorher war die
+  Anzeige dort vorgesehen, bekam den Benutzer aber nie. Bei einem Direktlink
+  auf einen Rechner kommen Name und Benutzer jetzt aus der Software-Antwort.
 - **Tab „Windows Updates“.** Unter Flotte: pro registriertem Rechner die
   offenen Windows-Updates aus dem RMM, nach Schweregrad, mit
   fehlgeschlagenen, letzter Installation, „Neustart nötig“ und Online-Status.

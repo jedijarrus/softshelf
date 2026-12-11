@@ -4166,7 +4166,7 @@ async def get_winupdates_overview() -> list[dict]:
     async with _db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT a.agent_id, a.hostname, a.last_seen, a.ring, "
+            "SELECT a.agent_id, a.hostname, a.logged_in_user, a.last_seen, a.ring, "
             "m.synced_at, m.status AS sync_status, m.error AS sync_error, "
             "m.action, m.action_at, m.action_by, "
             f"COALESCE(SUM(CASE WHEN {_WU_OPEN} THEN 1 ELSE 0 END), 0) AS open, "
@@ -4221,7 +4221,9 @@ async def get_winupdates_by_kb() -> list[dict]:
             f"MAX(w.kb) AS kb, MAX(w.title) AS title, MIN({_WU_SEV_RANK}) AS sev_rank, "
             "COUNT(DISTINCT w.agent_id) AS agents, "
             "COUNT(DISTINCT CASE WHEN w.result = 'failed' THEN w.agent_id END) AS failed, "
-            "GROUP_CONCAT(DISTINCT a.hostname) AS hosts "
+            # Benutzer in Klammern hinter dem Rechner; Windows-Benutzernamen
+            # enthalten kein Komma, der Split unten bleibt eindeutig.
+            "GROUP_CONCAT(DISTINCT a.hostname || COALESCE(' (' || NULLIF(a.logged_in_user, '') || ')', '')) AS hosts "
             "FROM agent_winupdates w "
             "JOIN agents a ON a.agent_id = w.agent_id "
             f"WHERE {_WU_OPEN} "

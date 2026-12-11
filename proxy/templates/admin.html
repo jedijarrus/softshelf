@@ -1910,7 +1910,8 @@ html[data-theme="dark"] .hdr-icon-btn .theme-moon { display: inline-block; }
 .wu-row:last-child { border-bottom: none; }
 .wu-row:hover, .wu-row.is-open { background: var(--bg-soft); }
 .wu-host { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 500; color: var(--fg); }
-.wu-host span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wu-host > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wu-user { color: var(--fg-4); font-weight: 400; }
 .wu-num { font-family: var(--mono); font-size: 13px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg); }
 .wu-num.zero { color: var(--fg-5); font-weight: 400; }
 .wu-sev { display: flex; gap: 5px; flex-wrap: wrap; min-width: 0; }
@@ -2407,6 +2408,10 @@ tr.row-banned .cell-time, tr.row-banned .copy-id { opacity: .55; }
 .agent-detail-titlewrap .section-title {
   margin-bottom: 2px;
   word-break: break-word;
+}
+.agent-detail-user {
+  color: var(--fg-4);
+  font-weight: 400;
 }
 .agent-detail-actions {
   display: flex;
@@ -9686,7 +9691,7 @@ function _wuKpis(u) {
 }
 
 function _wuRowMatches(r) {
-  if (_wuQuery && !(r.hostname || '').toLowerCase().includes(_wuQuery)) return false;
+  if (_wuQuery && !((r.hostname || '') + ' ' + (r.logged_in_user || '')).toLowerCase().includes(_wuQuery)) return false;
   switch (_wuFilter) {
     case 'open':     return _wuHasOpen(r);
     case 'critical': return r.critical > 0;
@@ -9816,7 +9821,7 @@ function _wuRenderAgents(u) {
     `<button class="sw-chip${_wuFilter === mode ? ' active' : ''}" type="button" onclick="wuSetFilter(${jsStr(mode)})">${label} <span class="sw-chip-count">${cnt[mode]}</span></button>`;
   const bar = `<div class="sw-filter-bar">
     <div class="input-search sw-filter-search">
-      <input class="input" type="search" id="wu-q" placeholder="Rechner filtern…" value="${esc(_wuQuery)}" oninput="_wuOnSearch(this)">
+      <input class="input" type="search" id="wu-q" placeholder="Rechner oder Benutzer filtern…" value="${esc(_wuQuery)}" oninput="_wuOnSearch(this)">
     </div>
     <div class="sw-filter-chips">
       ${chip('all', 'Alle')}${chip('open', 'Offen')}${chip('critical', 'Kritisch')}${chip('reboot', 'Neustart')}${chip('failed', 'Fehlgeschlagen')}
@@ -9832,7 +9837,7 @@ function _wuRenderAgents(u) {
     const dot = rs === 'online' ? 'status-online' : 'status-offline';
     const rsLabel = rs ? ('Im RMM ' + (_WU_RMM_STATUS[rs] || rs)) : (u.rmm_available ? 'Im RMM nicht gefunden' : 'RMM-Status unbekannt');
     const row = `<div class="wu-row${isOpen ? ' is-open' : ''}" onclick="wuToggle(${jsStr(r.agent_id)})">
-      <div class="wu-host" title="${esc(rsLabel)}"><span class="upd-dot ${dot}"></span><span>${esc(r.hostname)}</span></div>
+      <div class="wu-host" title="${esc(rsLabel)}"><span class="upd-dot ${dot}"></span><span>${esc(r.hostname)}${r.logged_in_user ? `<span class="wu-user"> · ${esc(r.logged_in_user)}</span>` : ''}</span></div>
       <div class="wu-num${r.open ? '' : ' zero'}">${r.open}</div>
       <div class="wu-sev">${_wuSevPills(r)}</div>
       <div class="wu-col-hide">${r.needs_reboot ? '<span class="wu-pill reboot">Neustart nötig</span>' : ''}</div>
@@ -9858,7 +9863,7 @@ function _wuRenderByKb() {
   const q = _wuQuery;
   const bar = `<div class="sw-filter-bar">
     <div class="input-search sw-filter-search">
-      <input class="input" type="search" id="wu-q" placeholder="KB, Titel oder Rechner filtern…" value="${esc(_wuQuery)}" oninput="_wuOnSearch(this)">
+      <input class="input" type="search" id="wu-q" placeholder="KB, Titel, Rechner oder Benutzer filtern…" value="${esc(_wuQuery)}" oninput="_wuOnSearch(this)">
     </div>
   </div>`;
   const rows = _wuByKb.filter(x => !q
@@ -13468,6 +13473,15 @@ function copyId(id, el) {
 
 let _currentAgent = null;  // {agent_id, hostname, banned}
 
+function _paintAgentDetailTitle() {
+  const a = _currentAgent;
+  const el = document.getElementById('agent-detail-title');
+  if (!a || !el) return;
+  el.innerHTML = esc(a.hostname || '')
+    + (a.logged_in_user ? `<span class="agent-detail-user"> · ${esc(a.logged_in_user)}</span>` : '')
+    + (a.banned ? ' · GESPERRT' : '');
+}
+
 async function openAgentDetail(agentId, hostname) {
   // Filter-State zuruecksetzen damit smart default greifen kann
   _agentSoftwareFilter = { q: '', mode: 'all' };
@@ -13478,6 +13492,7 @@ async function openAgentDetail(agentId, hostname) {
     hostname: hostname,
     banned: cached ? !!cached.banned : false,
     ring: cached ? (cached.ring ?? 3) : 3,
+    logged_in_user: cached ? (cached.logged_in_user || '') : '',
   };
   // Ring-Select befuellen + Labels aus Settings ziehen (async, non-blocking)
   const rs = document.getElementById('agent-detail-ring-select');
@@ -13495,10 +13510,8 @@ async function openAgentDetail(agentId, hostname) {
   document.getElementById('agents-list-view').style.display = 'none';
   document.getElementById('agents-detail-view').style.display = '';
 
-  const titleSuffix = _currentAgent.banned ? ' · GESPERRT' : '';
-  document.getElementById('agent-detail-title').textContent = hostname + titleSuffix;
-  const userInfo = _currentAgent.logged_in_user ? ` · User: ${_currentAgent.logged_in_user}` : '';
-  document.getElementById('agent-detail-sub').textContent = agentId + userInfo;
+  _paintAgentDetailTitle();
+  document.getElementById('agent-detail-sub').textContent = agentId;
   document.getElementById('agents-detail-body').innerHTML = '<div class="loading-block"><span class="spinner lg"></span><span class="loading-label">Software wird geladen</span></div>';
 
   // Action-Buttons je nach State togglen
@@ -13516,6 +13529,13 @@ async function openAgentDetail(agentId, hostname) {
     // zeigt Bs Detail-View As Software und die Action-Buttons feuern auf B.
     if (!_currentAgent || _currentAgent.agent_id !== agentId) return;
     _currentAgent.profiles = profResp.profiles || [];
+    // Direktlink (#agents/<id>) vor geladener Agent-Liste: Name und
+    // Benutzer kommen erst mit der Software-Antwort.
+    if (softwareData && softwareData.hostname) {
+      _currentAgent.hostname = softwareData.hostname;
+      if (softwareData.logged_in_user !== undefined) _currentAgent.logged_in_user = softwareData.logged_in_user || '';
+      _paintAgentDetailTitle();
+    }
     renderAgentDetail(softwareData, log);
   } catch (e) {
     if (!_currentAgent || _currentAgent.agent_id !== agentId) return;

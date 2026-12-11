@@ -4641,6 +4641,7 @@ async def get_agent_software(agent_id: str):
     return {
         "agent_id":       agent_id,
         "hostname":       agent["hostname"],
+        "logged_in_user": agent.get("logged_in_user"),
         "tactical_error": tactical_error,
         "items":          items,
         "total":          len(items),
