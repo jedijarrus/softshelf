@@ -1182,6 +1182,17 @@ function _sfRunWinget($runner, $exe, $outFile, $timeoutS, $appName) {
 """
 
 
+def _winget_uninstall_context(winget_id: str, display_name: str) -> tuple[list[str], list[str]]:
+    """Fremde Namen mit gleichem Praefix + App-Paket-Familien aus dem lokalen
+    winget-Katalog (siehe winget_catalog.uninstall_context)."""
+    try:
+        import winget_catalog as _wc
+        return _wc.uninstall_context(winget_id, display_name or "")
+    except Exception:
+        logger.exception("winget uninstall context failed for %s", winget_id)
+        return [], []
+
+
 def _build_winget_command(
     action: str,
     winget_id: str,
@@ -1228,6 +1239,15 @@ def _build_winget_command(
     safe_id = winget_id  # Regex-validiert, kein extra Escape nötig
     is_msstore = _is_msstore_id(winget_id)
     source_name = "msstore" if is_msstore else "winget"
+    # Aus dem lokalen Katalog: Namen anderer Programme, die mit dem
+    # display_name beginnen ("Contoso Studio" bei "Contoso") — die zaehlen in den
+    # Softwarelisten-Pruefungen nicht zum Paket. Dazu die App-Paket-Familien
+    # (MSIX), unter denen winget das Paket installiert.
+    arp_other: list[str] = []
+    appx_pfns: list[str] = []
+    if not is_msstore and (display_name or action == "uninstall"):
+        arp_other, appx_pfns = _winget_uninstall_context(winget_id, display_name)
+    arp_other_ps = ", ".join("'" + _ps_quote(n[:120]) + "'" for n in arp_other)
     version_arg = ""
     if version and action in ("install", "upgrade"):
         # Defense-in-depth: Version nur alphanumerisch + Punkt + Bindestrich
@@ -1314,7 +1334,7 @@ foreach ($k in $arpKeys) {{
     # SystemComponent=1: versteckte Teil-Pakete eines Bundles (Python Core
     # Interpreter, pip …) — die raeumt der Uninstaller des Bundles mit ab.
     Get-ItemProperty $k -ErrorAction SilentlyContinue |
-        Where-Object {{ $_.DisplayName -and ($_.DisplayName -match $dnRx) -and $_.SystemComponent -ne 1 }} |
+        Where-Object {{ $_.DisplayName -and ($_.DisplayName -match $dnRx) -and $_.SystemComponent -ne 1 -and (_sfOwnArp $_.DisplayName $dn) }} |
         ForEach-Object {{ $remaining += $_ }}
 }}
 if ($remaining.Count -gt 0) {{
@@ -1444,7 +1464,7 @@ if ($remaining.Count -gt 0) {{
 $dnOv = '{safe_dn2}'
 $stillThere = $false
 foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')) {{
-    if (Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnOv) }}) {{
+    if (Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ _sfOwnArp $_.DisplayName $dnOv }}) {{
         $stillThere = $true; break
     }}
 }}
@@ -1460,7 +1480,7 @@ if ($stillThere) {{
     Start-Sleep -Seconds 2
     $afterCount = 0
     foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')) {{
-        $afterCount += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnOv) }}).Count
+        $afterCount += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ _sfOwnArp $_.DisplayName $dnOv }}).Count
     }}
     _sfProgress ("ARP nach Override: $afterCount Eintraege uebrig")
 }}
@@ -1472,21 +1492,83 @@ if ($stillThere) {{
     # gemeldet (NSIS unter SYSTEM ohne durchgereichten /S Switch, klassischer
     # Firefox/IntelliJ-Case). Mit non-zero exit verhindern wir dass die
     # action_log als success geloggt wird, obwohl die Software noch da ist.
+    # App-Pakete (MSIX): winget unter SYSTEM entfernt sie nicht beim Benutzer
+    # — ein per-user registriertes Paket bleibt installiert,
+    # winget meldet trotzdem „Successfully uninstalled". Deshalb nach winget
+    # die Vorinstallation fuer neue Benutzer aufheben und das Paket bei allen
+    # Benutzern entfernen. Die Softwareliste (ARP) sieht MSIX nicht, die
+    # Nachpruefung zaehlt deshalb die verbliebenen Registrierungen mit.
+    appx_block = ""
+    if action == "uninstall" and appx_pfns:
+        pfn_ps = ", ".join("'" + p + "'" for p in appx_pfns)  # Regex-validiert
+        appx_block = f"""
+$sfPfns = @({pfn_ps})
+function _sfAppxOwn {{
+    @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {{ $sfPfns -contains $_.PackageFamilyName }})
+}}
+function _sfAppxUsers($p) {{
+    @($p.PackageUserInformation | Where-Object {{ [string]$_.InstallState -eq 'Installed' }} | ForEach-Object {{ [string]$_.UserSecurityId.Username }})
+}}
+function _sfProvOwn {{
+    @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object {{ $sfPfns -contains ($_.DisplayName + '_' + $_.PublisherId) }})
+}}
+foreach ($pp in (_sfProvOwn)) {{
+    try {{
+        Remove-AppxProvisionedPackage -Online -PackageName $pp.PackageName -ErrorAction Stop | Out-Null
+        _sfProgress "App-Paket: Vorinstallation fuer neue Benutzer entfernt ($($pp.PackageName))"
+        $sfAppxRemoved = $true
+    }} catch {{
+        _sfProgress "App-Paket: Vorinstallation nicht entfernt ($($pp.PackageName)): $($_.Exception.Message)"
+    }}
+}}
+foreach ($ap in (_sfAppxOwn)) {{
+    $u = _sfAppxUsers $ap
+    try {{
+        Remove-AppxPackage -Package $ap.PackageFullName -AllUsers -ErrorAction Stop
+        _sfProgress ("App-Paket entfernt: " + $ap.PackageFullName + $(if ($u.Count) {{ ' (' + ($u -join ', ') + ')' }} else {{ '' }}))
+        $sfAppxRemoved = $true
+    }} catch {{
+        # Nur vorbereitete (staged) Pakete ohne Benutzer: kein Fehlerfall
+        if ($u.Count) {{ _sfProgress "App-Paket nicht entfernt: $($ap.PackageFullName): $($_.Exception.Message)" }}
+    }}
+}}
+if ($sfAppxRemoved) {{ Start-Sleep -Seconds 2 }}
+foreach ($ap in (_sfAppxOwn)) {{
+    $u = _sfAppxUsers $ap
+    if ($u.Count) {{ $sfAppxLeft += ($ap.PackageFullName + ' (' + ($u -join ', ') + ')') }}
+    # Laeuft die App beim Benutzer noch, steht sie auf "pending removal" und
+    # verschwindet, sobald sie beendet wird (spaetestens bei der Abmeldung).
+    $pend = @($ap.PackageUserInformation | Where-Object {{ [string]$_.InstallState -match '(?i)pending\\s*removal' }} | ForEach-Object {{ [string]$_.UserSecurityId.Username }})
+    if ($pend.Count) {{ _sfProgress ('App-Paket wird entfernt, sobald die App beendet ist: ' + ($pend -join ', ')) }}
+}}
+foreach ($pp in (_sfProvOwn)) {{ $sfAppxLeft += ($pp.PackageName + ' (vorinstalliert)') }}
+"""
+
     final_uninstall_check = ""
-    if action == "uninstall" and display_name:
-        safe_dn3 = _ps_quote(display_name[:120])
+    if action == "uninstall" and (display_name or appx_pfns):
+        safe_dn3 = _ps_quote((display_name or "")[:120])
         final_uninstall_check = f"""
 $dnFinal = '{safe_dn3}'
 $restCount = 0
-foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')) {{
-    $restCount += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnFinal) }}).Count
+if ($dnFinal) {{
+    foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')) {{
+        $restCount += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ _sfOwnArp $_.DisplayName $dnFinal }}).Count
+    }}
 }}
 if ($restCount -gt 0) {{
     _sfProgress "FEHLER: Uninstall unvollstaendig, $restCount ARP-Eintrag(e) noch vorhanden (winget false-success?)"
     cmd /c "exit 1603"
-}} elseif ($sfArpFallbackRan -and $sfWingetExit -ne 0) {{
-    # winget scheiterte, der ARP-Fallback hat das Programm aber entfernt
-    _sfProgress "ARP-Fallback hat das Programm entfernt (winget-Fehler $sfWingetExit uebergangen)"
+}} elseif ($sfAppxLeft.Count -gt 0) {{
+    _sfProgress ('FEHLER: App-Paket noch installiert: ' + ($sfAppxLeft -join ', '))
+    cmd /c "exit 1603"
+}} elseif (($sfArpFallbackRan -or $sfAppxRemoved) -and $sfWingetExit -ne 0) {{
+    # winget scheiterte, ARP-Fallback bzw. App-Paket-Entfernung hat das
+    # Programm aber entfernt
+    if ($sfArpFallbackRan) {{
+        _sfProgress "SOFTSHELF_REMOVED: ARP-Fallback hat das Programm entfernt (winget-Fehler $sfWingetExit uebergangen)"
+    }} else {{
+        _sfProgress "SOFTSHELF_REMOVED: App-Paket entfernt (winget-Fehler $sfWingetExit uebergangen)"
+    }}
     cmd /c "exit 0"
 }}
 """
@@ -1500,11 +1582,11 @@ if ($restCount -gt 0) {{
     if action == "uninstall" and display_name:
         safe_dn4 = _ps_quote(display_name[:120])
         not_installed_block = f"""
-if ($sfWingetExit -eq {_WINGET_NO_INSTALLED_PACKAGE}) {{
+if ($sfWingetExit -eq {_WINGET_NO_INSTALLED_PACKAGE} -and -not $sfAppxRemoved -and $sfAppxLeft.Count -eq 0) {{
     $dnNi = '{safe_dn4}'
     $sfLeft = @()
     foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','Registry::HKEY_USERS\\*\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')) {{
-        $sfLeft += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnNi) }})
+        $sfLeft += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ _sfOwnArp $_.DisplayName $dnNi }})
     }}
     if ($sfLeft.Count -eq 0) {{
         _sfProgress 'SOFTSHELF_NOT_INSTALLED: Programm ist auf diesem Rechner nicht (mehr) installiert, nichts zu tun.'
@@ -1527,11 +1609,11 @@ if ($sfWingetExit -eq {_WINGET_NO_INSTALLED_PACKAGE}) {{
         system_profile_check = f"""
 if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) {{
     $dnSp = '{safe_dn5}'
-    $spSys = @(Get-ItemProperty 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnSp) }})
+    $spSys = @(Get-ItemProperty 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | Where-Object {{ _sfOwnArp $_.DisplayName $dnSp }})
     if ($spSys.Count -gt 0) {{
         $spMachine = 0
         foreach ($k in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')) {{
-            $spMachine += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -and $_.DisplayName.StartsWith($dnSp) }}).Count
+            $spMachine += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object {{ _sfOwnArp $_.DisplayName $dnSp }}).Count
         }}
         if ($spMachine -eq 0) {{
             _sfProgress ('SOFTSHELF_SYSTEM_PROFILE: ' + (@($spSys | ForEach-Object {{ $_.DisplayName + ' ' + $_.DisplayVersion }}) -join ', ') + ' ist nur im Profil des SYSTEM-Kontos installiert')
@@ -1546,6 +1628,18 @@ if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) {{
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 {_PS_FIND_WINGET}
 {_PS_RUN_WINGET}
+# Gehoert ein Eintrag der Softwareliste zu diesem Paket? Name beginnt mit dem
+# display_name, ist aber nicht der Name eines anderen Programms mit gleichem
+# Praefix ("Contoso Studio" bei "Contoso", Liste aus dem winget-Katalog).
+$sfDnOther = @({arp_other_ps})
+function _sfOwnArp([string]$n, [string]$dn) {{
+    if (-not $n -or -not $dn -or -not $n.StartsWith($dn)) {{ return $false }}
+    foreach ($x in $sfDnOther) {{ if ($n.StartsWith($x)) {{ return $false }} }}
+    return $true
+}}
+$sfArpFallbackRan = $false
+$sfAppxRemoved = $false
+$sfAppxLeft = @()
 $wingetExe = Find-WingetExe
 if (-not $wingetExe) {{
     _sfProgress "winget ist nicht installiert (App Installer fehlt)"
@@ -1574,6 +1668,7 @@ exit $LASTEXITCODE
     _sfRunWinget $sfwRunner $wingetExe ($sfwRunner + '.out') {int(timeout_s)} '{safe_app}'
     $sfWingetExit = $LASTEXITCODE
     {system_profile_check}
+    {appx_block}
     {uninstall_fallback_block}
     {uninstall_override_block}
     {final_uninstall_check}
@@ -1595,6 +1690,7 @@ _WINGET_SUCCESS_HINTS: list[str] = [
     "no newer package versions are available",   # 1Password-Case: installiert, nichts zu tun
     "no installed package found matching input criteria for upgrade",  # gleicher Effekt
     "softshelf_not_installed:",  # Uninstall: Programm war nicht (mehr) da
+    "softshelf_removed:",  # Uninstall: winget scheiterte, ARP-Fallback/App-Paket hat entfernt
 ]
 
 # Patterns die als HARD ERROR gewertet werden (auch bei "Erfolgs"-ExitCode).

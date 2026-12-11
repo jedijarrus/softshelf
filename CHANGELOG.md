@@ -71,6 +71,20 @@ Format: inspired by Keep-a-Changelog. Jede Version hat Gruppen
 
 ### Fixed
 
+- **winget-Deinstallation: andere Programme mit gleichem Namensanfang.** Die
+  Prüfungen nach der Deinstallation zählten jeden Eintrag der Softwareliste,
+  der mit dem Paketnamen beginnt. Die Deinstallation von „Contoso“ endete so
+  mit 1603, weil „Contoso Studio“ noch installiert war. Namen anderer Pakete aus
+  dem winget-Katalog, die mit dem Paketnamen plus Wort beginnen, zählen jetzt
+  nicht mehr dazu. Varianten mit Version, Klammer oder Architektur
+  („Contoso 2.1 (x64 de)“) gehören weiter zum Paket.
+- **winget-Deinstallation: App-Pakete (MSIX) beim Benutzer.** winget meldete
+  unter SYSTEM „Successfully uninstalled“, das für den Benutzer registrierte
+  App-Paket blieb aber installiert. Kennt der Katalog einen
+  App-Paket-Namen zum Paket, hebt die Deinstallation danach die
+  Vorinstallation für neue Benutzer auf und entfernt das Paket bei allen
+  Benutzern. Bleibt es irgendwo registriert, endet die Aktion mit Fehler.
+  Läuft die App noch, verschwindet sie beim Beenden; der Output sagt das.
 - **winget: „kein installiertes Paket gefunden“ landete als Erfolg im Log.**
   Upgrade und Deinstallation werden bei Exit `-1978335212` jetzt nach
   Exit-Code als Fehler gewertet, nicht mehr nach dem englischen Text. Der

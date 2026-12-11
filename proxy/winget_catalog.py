@@ -18,6 +18,7 @@ Query-API:
   - get_details(id)       → Einzelner dict mit derselben Struktur, oder None
 """
 import asyncio
+import functools
 import io
 import logging
 import os
@@ -466,3 +467,80 @@ async def get_versions(package_id: str) -> list[str]:
     if not ok:
         return []
     return await asyncio.to_thread(_query_versions, pid)
+
+
+# Fuer die Pruefungen nach einer Deinstallation: welche Eintraege der
+# Softwareliste gehoeren NICHT zum Paket, obwohl sie mit seinem Namen beginnen
+# ("Contoso Studio" ist nicht "Contoso"), und unter welchen App-Paket-Namen (MSIX)
+# installiert der Katalog das Paket.
+_PFN_RE = re.compile(r"[A-Za-z0-9.\-]{1,100}_[a-z0-9]{13}")
+# Fortsetzungen, die noch zum selben Programm gehoeren: Klammer, Version,
+# Architektur. Namen anderer Pakete mit so einer Fortsetzung ("Contoso (de)",
+# "Contoso 18") sind Varianten, keine fremden Programme.
+_ARP_VARIANT_RE = re.compile(r"\s*[\(\[]|\s+v?\d|\s+(x64|x86|arm64|64-bit|32-bit)\b", re.I)
+_ARP_OTHER_MAX = 60
+
+
+def _query_uninstall_context(package_id: str, display_name: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if not _CACHE_DB.exists():
+        return (), ()
+    pid = (package_id or "").strip()
+    dn = (display_name or "").strip()
+    conn = sqlite3.connect(f"file:{_CACHE_DB}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        other: set[str] = set()
+        if dn:
+            like = dn.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + " %"
+            rows = cur.execute(
+                """SELECT DISTINCT n.name, i.id FROM manifest m
+                   JOIN names n ON n.rowid = m.name
+                   JOIN ids   i ON i.rowid = m.id
+                   WHERE n.name LIKE ? ESCAPE '\\'""",
+                (like,),
+            ).fetchall()
+            own = {n for n, i in rows if i.lower() == pid.lower()}
+            for n, i in rows:
+                if i.lower() == pid.lower() or n in own or not n.startswith(dn + " "):
+                    continue
+                if _ARP_VARIANT_RE.match(n[len(dn):]):
+                    continue
+                other.add(n)
+        pfns = {
+            r[0] for r in cur.execute(
+                """SELECT DISTINCT p.pfn FROM manifest m
+                   JOIN ids i ON i.rowid = m.id
+                   JOIN pfns_map pm ON pm.manifest = m.rowid
+                   JOIN pfns p ON p.rowid = pm.pfn
+                   WHERE i.id = ?""",
+                (pid,),
+            ).fetchall()
+            if r[0] and _PFN_RE.fullmatch(r[0])
+        }
+    finally:
+        conn.close()
+    # Kuerzeste zuerst; was mit einem schon erfassten Namen beginnt, ist
+    # abgedeckt ("Contoso Studio" deckt "Contoso Studio Tools" mit ab).
+    kept: list[str] = []
+    for n in sorted(other, key=lambda s: (len(s), s)):
+        if not any(n.startswith(k) for k in kept):
+            kept.append(n)
+    return tuple(kept[:_ARP_OTHER_MAX]), tuple(sorted(pfns))
+
+
+@functools.lru_cache(maxsize=512)
+def _uninstall_context_cached(package_id: str, display_name: str, _mtime: float):
+    return _query_uninstall_context(package_id, display_name)
+
+
+def uninstall_context(package_id: str, display_name: str) -> tuple[list[str], list[str]]:
+    """(Namen anderer Katalog-Pakete, die mit display_name + Wort beginnen;
+    App-Paket-Familiennamen des Pakets). Leer, wenn der Katalog fehlt.
+    Synchron und gecacht pro Katalog-Stand (wenige ms beim ersten Aufruf)."""
+    try:
+        mtime = _CACHE_DB.stat().st_mtime if _CACHE_DB.exists() else 0.0
+        other, pfns = _uninstall_context_cached(package_id or "", display_name or "", mtime)
+        return list(other), list(pfns)
+    except Exception:
+        logger.exception("uninstall_context failed for %s", package_id)
+        return [], []
